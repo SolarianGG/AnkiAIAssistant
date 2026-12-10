@@ -17,9 +17,15 @@ reach your phone through a normal AnkiWeb sync.
 - **Change (asks you first):** deleting notes and decks, renaming and moving decks, find and replace, editing more
   than 20 notes at once, changing note types, editing fields, templates and CSS, deck options, rescheduling,
   renaming and removing tags.
-- **Web:** image search on Wikipedia and Wikimedia Commons, with a vision model that checks each image fits
-  the word; dictionary entries from [Kaikki.org](https://kaikki.org) (Wiktionary data: gender, plural, forms,
-  IPA, meanings, recordings); example sentences from [Tatoeba](https://tatoeba.org); reading a web page as text.
+- **Images:** the assistant searches for a picture by default when a new vocabulary note has a dedicated image
+  field. It searches Wikipedia and Wikimedia Commons and uses a vision model to check that the picture fits
+  the word. With optional [Tavily](https://www.tavily.com) configured, the assistant can try it when the usual
+  search yields no usable picture.
+- **Pronunciation and dictionary data:** [Kaikki.org](https://kaikki.org) supplies Wiktionary data. For
+  recordings, the assistant prefers the edition written in the word's language when available, such as Polish
+  Wiktionary for `piłka` or German Wiktionary for `Hund`. It falls back to the English Wiktionary extract if
+  the local edition yields no recording. The assistant also looks up grammar, IPA and definitions, finds
+  example sentences in [Tatoeba](https://tatoeba.org), and can read a web page as text.
 
 Example requests:
 
@@ -78,6 +84,8 @@ Example requests:
     - **Providers:** the API base (ending with `/v1`) and the key of each provider, e.g. OpenRouter
       `https://openrouter.ai/api/v1`, Ollama `http://localhost:11434/v1`;
     - **Models:** the provider and the model of each role.
+    - **General → Tavily API key (optional):** enables fallback image search. You can also set
+      `TAVILY_API_KEY` in the environment. Saved changes take effect in a new chat dialog.
 4. Open the chat with **Tools > AI Assistant**.
 
 All settings are described in [`anki_ai_assistant/config.md`](anki_ai_assistant/config.md), which Anki also
@@ -98,6 +106,10 @@ every request, each step with its tool calls and results, and the full error.
 
 On OpenRouter a free or cheap host sometimes breaks tool calls. Pick the hosts with the role's `extra_body`,
 e.g. `{"provider": {"order": ["fireworks"]}}`.
+
+If OpenRouter reports `Reasoning is mandatory for this endpoint and cannot be disabled` during image search,
+open **Models → Image search** and choose a supported **Reasoning effort**, such as `low` for `z-ai/glm-5.3`.
+Save the setting and start a new dialog.
 
 ## Building from source
 
