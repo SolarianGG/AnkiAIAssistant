@@ -16,7 +16,7 @@ from ..core.history import NativeToolHistory
 from ..core.logs import log, log_step, short
 from .download import DownloadFileTool
 from .net import WebCache
-from .search import OpenSERPWebPageSearchTool, WebImageSearchTool
+from .search import OpenSERPWebPageSearchTool, TavilyImageSearchTool, WebImageSearchTool
 
 SEARCHER_INSTRUCTIONS = """You are a web image search agent. You get ONE word or concept and must find a picture that clearly depicts it.
 1. Call web_image_search with ONLY the English translation, e.g. query='dog' for 'Hund (dog)'.
@@ -31,6 +31,11 @@ SEARCHER_INSTRUCTIONS = """You are a web image search agent. You get ONE word or
 3. Only after download_file has returned the saved path, call final_answer with word, image_url and that image_path.
 Call one tool per step and wait for its result: never call download_file and final_answer in the same step.
 Your answer is checked by an image validator. If it rejects the image, read the reason and try another image."""
+
+TAVILY_INSTRUCTIONS = """
+If web_image_search returns no usable candidate, or its candidates cannot be downloaded or pass validation,
+call tavily_image_search with the English meaning. Add context to distinguish ambiguous words.
+Download and submit a Tavily candidate for the same validation before giving up, if one is available."""
 
 # Replaces smolagents' default managed agent task, which asks for a free-form 3-section report
 SEARCHER_TASK_TEMPLATE = """You're '{{name}}', a helper agent. Your manager submitted this task:
@@ -167,7 +172,7 @@ def _tool_calls(memory: Any) -> list[str]:
     return [call.name for step in getattr(memory, "steps", []) for call in (getattr(step, "tool_calls", None) or [])]
 
 
-def make_image_validator(model: Model, download_dir: Path):
+def make_image_validator(model: Model, download_dir: Path, tavily_enabled: bool = False):
     """Build a final_answer check for image_searcher. It raises with a reason the agent can act upon."""
     download_dir = Path(download_dir).resolve()
 
@@ -184,7 +189,12 @@ def make_image_validator(model: Model, download_dir: Path):
             # Let the searcher give up and report to the manager instead of looping until max_steps,
             # but only after it really tried: models give up with an invented reason before any download
             calls = _tool_calls(memory)
+            if tavily_enabled and TavilyImageSearchTool.name not in calls:
+                if "download_file" in calls or "web_image_search" in calls:
+                    raise ValueError("Try tavily_image_search before giving up. Download and submit a usable result.")
             if "download_file" in calls or calls.count("web_image_search") >= GIVE_UP_AFTER_SEARCHES:
+                return True
+            if tavily_enabled and TavilyImageSearchTool.name in calls:
                 return True
             raise ValueError("Do not give up yet: call web_image_search, then download_file with a result's "
                              "image_url (or its thumbnail_url), and answer with the path download_file returns.")
@@ -227,8 +237,9 @@ def make_image_validator(model: Model, download_dir: Path):
 
 
 def build_image_searcher(model: Model, validator_model: Model, download_dir: Path, cache: WebCache,
-                         max_steps: int, verbosity_level: int, openserp_base_url: str = "") -> DictManagedAgent:
-    """Images come from Wikimedia, and first from OpenSERP if its URL is set."""
+                         max_steps: int, verbosity_level: int, openserp_base_url: str = "",
+                         tavily_api_key: str = "") -> DictManagedAgent:
+    """Try Wikimedia or OpenSERP first, with Tavily available as a fallback."""
     tools: list[Tool] = []
     client = None
     if openserp_base_url:
@@ -237,15 +248,20 @@ def build_image_searcher(model: Model, validator_model: Model, download_dir: Pat
         client = OpenSERP(base_url=openserp_base_url)
         tools.append(OpenSERPWebPageSearchTool(client))
     tools += [WebImageSearchTool(cache, client), DownloadFileTool(download_dir), SearcherFinalAnswerTool()]
+    tavily_api_key = tavily_api_key.strip()
+    instructions = SEARCHER_INSTRUCTIONS
+    if tavily_api_key:
+        tools.append(TavilyImageSearchTool(cache, tavily_api_key))
+        instructions += TAVILY_INSTRUCTIONS
     return DictManagedAgent(
         model=model,
         tools=tools,
         name="image_searcher",
         description=SEARCHER_DESCRIPTION,
-        instructions=SEARCHER_INSTRUCTIONS,
+        instructions=instructions,
         prompt_templates=_searcher_prompt_templates(),
         max_steps=max_steps,
-        final_answer_checks=[make_image_validator(validator_model, download_dir)],
+        final_answer_checks=[make_image_validator(validator_model, download_dir, bool(tavily_api_key))],
         # The manager's log shows only the call and its result: the searches, downloads and rejections go here
         step_callbacks=[log_step],
         verbosity_level=verbosity_level,

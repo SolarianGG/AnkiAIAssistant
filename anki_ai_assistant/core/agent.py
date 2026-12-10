@@ -1,5 +1,6 @@
 import importlib.resources
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +126,7 @@ def build_agent(config: dict[str, Any], tools: list[Tool], download_dir: Path, c
         max_steps=int(config["roles"]["searcher"].get("max_steps", 20)),
         verbosity_level=verbosity_level,
         openserp_base_url=config.get("openserp_base_url", ""),
+        tavily_api_key=config.get("tavily_api_key") or os.getenv("TAVILY_API_KEY", ""),
     )]
 
     return AssistantAgent(

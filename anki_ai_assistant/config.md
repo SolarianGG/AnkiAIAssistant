@@ -17,6 +17,8 @@ Tools > Add-ons > Config and the ⚙ button of the chat open the add-on's settin
 
 **openserp_base_url**: a self-hosted OpenSERP server, tried first for image search. Images come from Wikipedia and Wikimedia Commons without it (and when it is not running), so it can stay empty.
 
+**tavily_api_key**: optional fallback for image search when the existing sources yield no usable image. Set it in AI Assistant settings under General, or use the `TAVILY_API_KEY` environment variable (the development CLI also reads it from `.env`). A key saved in Anki's add-on config is stored in plain text. For a comparison, run the same image requests with and without the key in fresh dialogs and count how many produce a downloaded image that passes validation.
+
 `llm_timeout` is the per-request timeout in seconds, `llm_max_retries` how many times a failed request is resent.
 
 `context_length` (optional, Ollama only; other providers ignore it) is the model's context window in tokens; `0` or no value uses the Ollama server's default (`OLLAMA_CONTEXT_LENGTH`, often 4096 or 8192). The assistant's instructions and tools alone take about 5500 tokens, so 16384 is the minimum for the manager and 32768 is recommended for longer dialogs; a larger context needs more memory. Ollama's OpenAI endpoint cannot set the context per request, so the add-on creates a model `<model>-ctx<N>` in Ollama once: it uses the same weights, nothing is downloaded, and it appears in `ollama list`. When the dialog outgrows the context, the assistant stops with an error instead of answering nonsense.

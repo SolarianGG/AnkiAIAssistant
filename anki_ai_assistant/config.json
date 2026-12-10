@@ -11,6 +11,7 @@
   "profile_name": "",
   "profiles": [],
   "openserp_base_url": "",
+  "tavily_api_key": "",
   "llm_timeout": 180,
   "llm_max_retries": 2
 }

@@ -16,7 +16,7 @@ from anki_ai_assistant.web.dictionary import (COMMONS_API, DictionaryLookupTool,
 from anki_ai_assistant.web.media import prepare_image
 from anki_ai_assistant.web.net import NotFound, WebCache
 from anki_ai_assistant.web.page import WebFetchTool, html_to_text
-from anki_ai_assistant.web.search import WebImageSearchTool
+from anki_ai_assistant.web.search import TAVILY_API, TavilyImageSearchTool, WebImageSearchTool
 from anki_ai_assistant.web.tools import web_tools
 
 HUND = {
@@ -291,6 +291,34 @@ def test_image_search_uses_openserp_when_it_answers():
     assert results == [{"title": "Dog", "image_url": "https://i/dog.jpg", "thumbnail_url": None}]
 
 
+def test_tavily_image_search_returns_cached_download_candidates(tmp_path, monkeypatch):
+    import httpx
+
+    requests = []
+
+    def post(url, **kwargs):
+        requests.append((url, kwargs))
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"images": [
+            {"url": "https://i/dog.jpg?token=demo", "description": "A dog on grass"},
+            {"url": "https://i/dog.jpg?token=demo"},
+            {"url": "file:///dog.jpg"},
+            "https://i/puppy.jpg",
+        ]})
+
+    monkeypatch.setattr(httpx, "post", post)
+    tool = TavilyImageSearchTool(WebCache(tmp_path), "test-key")
+    expected = [
+        {"title": "A dog on grass", "image_url": "https://i/dog.jpg?token=demo", "thumbnail_url": None},
+        {"title": "Tavily image", "image_url": "https://i/puppy.jpg", "thumbnail_url": None},
+    ]
+    assert tool(query="dog", limit=2) == expected
+    assert tool(query="dog", limit=2) == expected
+    [(url, options)] = requests
+    assert url == TAVILY_API
+    assert options["headers"]["Authorization"] == "Bearer test-key"
+    assert options["json"]["include_images"] and options["json"]["include_image_descriptions"]
+
+
 def test_fetch_asks_a_busy_server_again(monkeypatch):
     import httpx
 
@@ -345,6 +373,12 @@ def test_image_validator_wants_a_real_download_and_a_real_try(tmp_path):
         validate({"word": "dog", "error": "The image download failed"}, memory("web_image_search"))
     assert validate({"word": "dog", "error": "403"}, memory("web_image_search", "download_file"))
     assert validate({"word": "dog", "error": "nothing found"}, memory(*["web_image_search"] * 3))
+
+    validate_with_tavily = make_image_validator(model=None, download_dir=tmp_path, tavily_enabled=True)
+    failure = {"word": "dog", "error": "nothing usable"}
+    with pytest.raises(ValueError, match="Try tavily_image_search"):
+        validate_with_tavily(failure, memory("web_image_search", "download_file"))
+    assert validate_with_tavily(failure, memory("web_image_search", "tavily_image_search"))
 
 
 def test_searcher_out_of_steps_reports_its_real_errors():

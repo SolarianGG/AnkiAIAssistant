@@ -1,15 +1,17 @@
-"""Web and image search: Wikipedia and Wikimedia Commons, and a self-hosted OpenSERP server if there is one."""
+"""Web and image search through Wikimedia and optional OpenSERP and Tavily services."""
 
 from pathlib import PurePosixPath
 from typing import Any
 
+import httpx
 from smolagents import Tool
 
 from ..core.logs import log, short
-from .net import WebCache
+from .net import MAX_DOWNLOAD_TIMEOUT, USER_AGENT, WebCache
 
 WIKIPEDIA_API = "https://en.wikipedia.org/w/api.php"
 COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+TAVILY_API = "https://api.tavily.com/search"
 # Big enough for a card; store_media shrinks it further
 IMAGE_WIDTH = 800
 
@@ -95,6 +97,57 @@ class WebImageSearchTool(Tool):
                 log.warning("OpenSERP image search failed for %r (%s: %s): searching Wikimedia",
                             query, type(e).__name__, short(e, 500))
         return wikimedia_images(self.cache, query, limit)
+
+
+class TavilyImageSearchTool(Tool):
+    name = "tavily_image_search"
+    description = ("Find additional image candidates when web_image_search did not yield a usable picture. "
+                   "Returns the same title, image_url and thumbnail_url fields.")
+    inputs = WebImageSearchTool.inputs
+    output_type = "array"
+
+    def __init__(self, cache: WebCache, api_key: str, **kwargs):
+        super().__init__(**kwargs)
+        self.cache = cache
+        self.api_key = api_key
+
+    def forward(self, query: str, limit: int | None = None) -> list[dict]:
+        limit = max(1, min(limit or 5, 10))
+        query = query.strip()
+        cache_key = f"tavily-images:{limit}:{query}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            response = httpx.post(
+                TAVILY_API,
+                headers={"Authorization": f"Bearer {self.api_key}", "User-Agent": USER_AGENT},
+                json={"query": query, "search_depth": "basic", "max_results": limit,
+                      "include_images": True, "include_image_descriptions": True, "safe_search": True},
+                timeout=MAX_DOWNLOAD_TIMEOUT,
+            )
+            response.raise_for_status()
+            images = response.json()["images"]
+        except httpx.HTTPStatusError as e:
+            raise RuntimeError(f"Tavily image search failed (HTTP {e.response.status_code}).") from None
+        except (httpx.RequestError, ValueError, KeyError, TypeError):
+            raise RuntimeError("Tavily image search could not retrieve a valid response.") from None
+        if not isinstance(images, list):
+            raise RuntimeError("Tavily image search returned an invalid images list.")
+
+        results, seen = [], set()
+        for image in images:
+            url = image.get("url") if isinstance(image, dict) else image
+            if not isinstance(url, str) or not url.startswith(("https://", "http://")) or url in seen:
+                continue
+            seen.add(url)
+            description = image.get("description") if isinstance(image, dict) else None
+            results.append({"title": description or "Tavily image", "image_url": url, "thumbnail_url": None})
+            if len(results) == limit:
+                break
+        self.cache.put(cache_key, results)
+        return results
 
 
 class OpenSERPWebPageSearchTool(Tool):
