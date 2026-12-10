@@ -132,6 +132,46 @@ def test_dictionary_lookup_reports_a_missing_word_and_a_failed_tatoeba():
     assert "503" in result["examples_error"]
 
 
+@pytest.mark.parametrize(
+    ("word", "language", "local_url", "local_file"),
+    [
+        ("piłka", "Polish", "https://kaikki.org/plwiktionary/j%C4%99zyk%20polski/meaning/p/pi/pi%C5%82ka.jsonl",
+         "Pl-piłka.ogg"),
+        ("Hund", "German", "https://kaikki.org/dewiktionary/Deutsch/meaning/H/Hu/Hund.jsonl", "De-Hund2.ogg"),
+    ],
+)
+def test_dictionary_lookup_prefers_the_words_own_edition(word, language, local_url, local_file):
+    source = {"word": word, "pos": "noun", "sounds": [{"ipa": "test"}], "senses": [{"glosses": ["test meaning"]}]}
+    if language == "German":
+        source["sounds"] += HUND["sounds"]
+    url = f"https://audio.example/{local_file}"
+    local = {"word": word, "sounds": [{"audio": local_file, "ogg_url": url}]}
+    commons = {"query": {"pages": {"1": {"title": f"File:{local_file}", "videoinfo": [{"url": url}]}}}}
+    cache = FakeCache({kaikki_url(word, language): source, local_url: local, COMMONS_API: commons})
+
+    result = json.loads(DictionaryLookupTool(cache)(word=word, language=language, translation_language=language))
+
+    assert result["entries"][0]["senses"] == ["test meaning"]
+    assert result["entries"][0]["audio"] == [{"url": url, "filename": local_file}]
+
+
+def test_dictionary_lookup_falls_back_when_local_edition_has_no_available_file():
+    local_url = "https://kaikki.org/dewiktionary/Deutsch/meaning/H/Hu/Hund.jsonl"
+
+    class MissingLocalRecording(FakeCache):
+        def get_text(self, url, params=None, timeout=None):
+            if url == COMMONS_API and params["titles"] == "File:missing.ogg":
+                return json.dumps({"query": {"pages": {"-1": {"missing": ""}}}})
+            return super().get_text(url, params, timeout)
+
+    cache = MissingLocalRecording({
+        kaikki_url("Hund", "German"): HUND,
+        local_url: {"sounds": [{"audio": "missing.ogg", "ogg_url": "https://audio.example/missing.ogg"}]},
+    })
+    result = json.loads(DictionaryLookupTool(cache)(word="Hund", language="de", translation_language="de"))
+    assert result["entries"][0]["audio"][0]["filename"] == "De-Hund.mp3"
+
+
 def test_web_cache_keeps_answers_and_404s(tmp_path, monkeypatch):
     calls = []
 

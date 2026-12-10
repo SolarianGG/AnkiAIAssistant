@@ -5,11 +5,13 @@ from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
+import httpx
 from smolagents import Tool
 
+from ..core.logs import log
 from .net import NotFound, WebCache
 
-KAIKKI_URL = "https://kaikki.org/dictionary/{language}/meaning/{first}/{prefix}/{word}.jsonl"
+KAIKKI_URL = "https://kaikki.org/{edition}/{language}/meaning/{first}/{prefix}/{word}.jsonl"
 TATOEBA_URL = "https://api.tatoeba.org/unstable/sentences"
 COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 
@@ -27,6 +29,28 @@ LANGUAGES = {
 }
 ALIASES = {"norwegian": "Norwegian Bokmål", "mandarin": "Chinese", "farsi": "Persian", "croatian": "Serbo-Croatian",
            "serbian": "Serbo-Croatian", "bosnian": "Serbo-Croatian"}
+
+# Kaikki publishes these editions separately from its English Wiktionary extract.
+LOCAL_EDITIONS = {
+    "Chinese": ("zh", "漢語"),
+    "Czech": ("cs", "čeština"),
+    "Dutch": ("nl", "Nederlands"),
+    "French": ("fr", "Français"),
+    "German": ("de", "Deutsch"),
+    "Greek": ("el", "Greek"),
+    "Indonesian": ("id", "Bahasa Indonesia"),
+    "Italian": ("it", "Italiano"),
+    "Japanese": ("ja", "日本語"),
+    "Korean": ("ko", "한국어"),
+    "Malay": ("ms", "Bahasa Melayu"),
+    "Polish": ("pl", "język polski"),
+    "Portuguese": ("pt", "Português"),
+    "Russian": ("ru", "Русский"),
+    "Spanish": ("es", "Español"),
+    "Thai": ("th", "ไทย"),
+    "Turkish": ("tr", "Türkçe"),
+    "Vietnamese": ("vi", "Tiếng Việt"),
+}
 
 MAX_ENTRIES = 4
 MAX_SENSES = 6
@@ -51,13 +75,16 @@ def resolve_language(language: str) -> tuple[str, str | None]:
     if lower in ALIASES:
         name = ALIASES[lower]
         return name, LANGUAGES[name][1]
+    for name, (code, local_name) in LOCAL_EDITIONS.items():
+        if lower in (name.lower(), code, local_name.lower()):
+            return name, LANGUAGES.get(name, ("", None))[1]
     # Any other language Wiktionary has, under its English name; Tatoeba's code is unknown then
     return text[:1].upper() + text[1:], None
 
 
-def kaikki_url(word: str, language: str) -> str:
-    return KAIKKI_URL.format(language=quote(language), first=quote(word[:1]), prefix=quote(word[:2]),
-                             word=quote(word))
+def kaikki_url(word: str, language: str, edition: str = "dictionary") -> str:
+    return KAIKKI_URL.format(edition=edition, language=quote(language, safe=""), first=quote(word[:1], safe=""),
+                             prefix=quote(word[:2], safe=""), word=quote(word, safe=""))
 
 
 def _forms(entry: dict) -> list[str]:
@@ -173,9 +200,31 @@ def lookup_entries(cache: WebCache, word: str, language: str) -> tuple[str, list
             continue
         entries = [compact_entry(json.loads(line)) for line in text.splitlines()[:MAX_ENTRIES] if line.strip()]
         if entries:
-            resolve_audio(cache, entries)
             return variant, entries
     raise NotFound(word)
+
+
+def lookup_local_audio(cache: WebCache, word: str, language: str) -> list[dict]:
+    """Find pronunciation recordings in the edition written in the language of the word."""
+    edition = LOCAL_EDITIONS.get(language)
+    if edition is None:
+        return []
+    code, native_name = edition
+    try:
+        text = cache.get_text(kaikki_url(word, native_name, f"{code}wiktionary"))
+        audio_by_file = {}
+        for line in text.splitlines():
+            if line.strip():
+                for recording in _audio(json.loads(line)):
+                    audio_by_file.setdefault(recording["file"], recording)
+        entry = {"audio": list(audio_by_file.values())[:MAX_ENTRIES * MAX_AUDIO]}
+        resolve_audio(cache, [entry])
+        return entry.get("audio", [])[:MAX_AUDIO]
+    except NotFound:
+        return []
+    except (httpx.HTTPError, TimeoutError, ValueError, RuntimeError) as e:
+        log.info("Pronunciation lookup in %swiktionary for %r failed (%s).", code, word, type(e).__name__)
+        return []
 
 
 def tatoeba_examples(cache: WebCache, word: str, language: str, translation: str) -> list[dict]:
@@ -201,6 +250,7 @@ class DictionaryLookupTool(Tool):
     description = (
         "Look a word up in Wiktionary: part of speech, a head line with gender and key forms (plural, past tense...), "
         "IPA, meanings in English, and pronunciation recordings ('audio': url and filename to pass to store_media). "
+        "Recordings from the word's language edition are preferred when available. "
         "Also returns example sentences with translations from Tatoeba. Use it for grammar, pronunciation and "
         "examples instead of writing them from memory. Pass the base form (infinitive, nominative singular)."
     )
@@ -224,11 +274,21 @@ class DictionaryLookupTool(Tool):
         result: dict[str, Any] = {"word": word, "language": name}
         try:
             found, entries = lookup_entries(self.cache, word, name)
-            result["word"], result["entries"] = found, entries
         except NotFound:
-            result["entries"] = []
-            result["note"] = (f"Wiktionary has no {name} entry for '{word}'. Check the spelling, the base form and "
-                              "the language name; do not make the entry up.")
+            found, entries = word, []
+            result["note"] = (f"The English Wiktionary extract has no {name} entry for '{word}'. Check the spelling, "
+                              "the base form and the language name; do not make the entry up.")
+
+        local_audio = lookup_local_audio(self.cache, found, name)
+        if local_audio:
+            if not entries:
+                entries = [{"head": found}]
+            for entry in entries:
+                entry.pop("audio", None)
+            entries[0]["audio"] = local_audio
+        else:
+            resolve_audio(self.cache, entries)
+        result["word"], result["entries"] = found, entries
 
         _, translation_code = resolve_language(translation_language or "English")
         if code and translation_code and code != translation_code:
