@@ -2,6 +2,7 @@ import copy
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 DEFAULTS_PATH = Path(__file__).resolve().parent.parent / "config.json"
 
@@ -138,4 +139,17 @@ def check_config(config: dict[str, Any]) -> list[str]:
             problems.append(f"Provider '{name}': the API base must be an http(s) URL ending with /v1.")
     for profile in [current_profile(config)] + list(config.get("profiles") or []):
         problems += _role_problems(profile.get("roles") or {}, providers, f"Profile '{profile_label(profile)}', ")
+    langfuse = config.get("langfuse") or {}
+    base_url, public_key, secret_key = (str(langfuse.get(key, "")).strip()
+                                        for key in ("base_url", "public_key", "secret_key"))
+    if any((base_url, public_key, secret_key)) and not all((base_url, public_key, secret_key)):
+        problems.append("Langfuse: enter the base URL and both keys, or clear all three fields.")
+    if base_url:
+        try:
+            url = urlsplit(base_url)
+            valid_url = url.scheme in ("http", "https") and bool(url.hostname) and url.username is None
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            problems.append("Langfuse: enter an HTTP or HTTPS base URL.")
     return problems

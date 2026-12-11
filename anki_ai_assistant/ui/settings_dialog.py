@@ -7,7 +7,7 @@ import copy
 import json
 from collections.abc import Callable
 
-from aqt.qt import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
+from aqt.qt import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
                     QLabel, QLineEdit, QPushButton, QSpinBox, QTableWidget, QTabWidget,
                     QVBoxLayout, QWidget)
 from aqt.utils import showWarning
@@ -187,6 +187,25 @@ class SettingsDialog(QDialog):
         self.retries.setValue(int(self.config.get("llm_max_retries", 2)))
         general.addRow("Retries of a failed request", self.retries)
         tabs.addTab(general_tab, "General")
+
+        langfuse_tab = QWidget(self)
+        langfuse_form = QFormLayout(langfuse_tab)
+        langfuse = self.config.get("langfuse") or {}
+        self.langfuse_url = QLineEdit(langfuse.get("base_url", ""), langfuse_tab)
+        self.langfuse_url.setPlaceholderText("https://cloud.langfuse.com")
+        langfuse_form.addRow("Base URL", self.langfuse_url)
+        self.langfuse_public_key = QLineEdit(langfuse.get("public_key", ""), langfuse_tab)
+        langfuse_form.addRow("Public key", self.langfuse_public_key)
+        self.langfuse_secret_key = QLineEdit(langfuse.get("secret_key", ""), langfuse_tab)
+        self.langfuse_secret_key.setEchoMode(QLineEdit.EchoMode.Password)
+        langfuse_form.addRow("Secret key", self.langfuse_secret_key)
+        self.langfuse_capture = QCheckBox("Include excerpts of requests, replies and tool results", langfuse_tab)
+        self.langfuse_capture.setChecked(bool(langfuse.get("capture_content")))
+        langfuse_form.addRow(self.langfuse_capture)
+        langfuse_form.addRow(QLabel(
+            "Enter your Langfuse project credentials to trace Anki requests. Clear all three fields to use "
+            "process environment settings. Saved keys are stored in the add-on config.", langfuse_tab, wordWrap=True))
+        tabs.addTab(langfuse_tab, "Langfuse")
 
         tabs.currentChanged.connect(lambda _index: self._refresh_providers())
         self._refresh_providers()
@@ -374,6 +393,12 @@ class SettingsDialog(QDialog):
         config["tavily_api_key"] = self.tavily_key.text().strip()
         config["llm_timeout"] = self.timeout.value()
         config["llm_max_retries"] = self.retries.value()
+        config["langfuse"] = {
+            "base_url": self.langfuse_url.text().strip(),
+            "public_key": self.langfuse_public_key.text().strip(),
+            "secret_key": self.langfuse_secret_key.text().strip(),
+            "capture_content": self.langfuse_capture.isChecked(),
+        }
         problems = check_config(config)
         if problems:
             raise ValueError("\n".join(problems))

@@ -10,6 +10,7 @@ from smolagents.utils import AgentGenerationError, AgentToolCallError, AgentTool
 
 from .history import NativeToolHistory
 from .checks import WRITE_RISKS, check_answer_has_text, check_changes_made
+from .config import current_profile, profile_label
 from .models import build_model
 from .prompts import ASSISTANT_INSTRUCTIONS
 from .transcript import TOOL_ERROR_PREFIX
@@ -129,7 +130,7 @@ def build_agent(config: dict[str, Any], tools: list[Tool], download_dir: Path, c
         tavily_api_key=config.get("tavily_api_key") or os.getenv("TAVILY_API_KEY", ""),
     )]
 
-    return AssistantAgent(
+    agent = AssistantAgent(
         model=build_model(config, "manager"),
         tools=tools + web_tools(cache),
         managed_agents=managed_agents,
@@ -138,6 +139,8 @@ def build_agent(config: dict[str, Any], tools: list[Tool], download_dir: Path, c
         max_steps=int(config["roles"]["manager"].get("max_steps", 20)),
         verbosity_level=verbosity_level,
     )
+    agent.profile_name = profile_label(current_profile(config))
+    return agent
 
 
 def _prompt_templates() -> dict:

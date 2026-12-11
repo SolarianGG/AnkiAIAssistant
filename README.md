@@ -149,3 +149,42 @@ scripts/             vendor.py, build_addon.py, dev_link.ps1
 tests/
 main.py              dev CLI
 ```
+
+## Langfuse tracing and evaluation
+
+Create a Langfuse project and set these variables from its API Keys page. Use Langfuse Cloud or a
+self-hosted server that supports the [v5 Python SDK](https://langfuse.com/docs/observability/sdk/upgrade-path/python-v4-to-v5).
+
+```dotenv
+LANGFUSE_BASE_URL=<project endpoint>
+LANGFUSE_PUBLIC_KEY=<project public key>
+LANGFUSE_SECRET_KEY=<project secret key>
+```
+
+For Anki, install the updated add-on and restart Anki. Open **AI Assistant Settings → Langfuse**
+and enter the project URL and keys. From a development checkout linked to Anki, refresh the
+bundled dependencies with `uv run scripts/vendor.py` before restarting. Anki also reads these
+environment variables when the settings fields are empty.
+
+Put the variables in the repository's ignored `.env` for CLI and benchmark runs. To capture content
+from Anki, tick **Include excerpts of requests, replies and tool results**. For CLI runs, set
+`ANKI_LANGFUSE_CAPTURE_CONTENT=1`.
+By default, the integration exports operation names, models, timings, token counts where available,
+outcomes and scores. With content capture enabled, model observations include the latest text excerpt
+and returned tool calls. The integration omits the full message history and raw images.
+
+Run the benchmark from the repository root. Omit `--profile` to use the current profile.
+
+```powershell
+uv run python -m scripts.benchmark --repeat 3
+uv run python -m scripts.benchmark --profile "Profile A" --profile "Profile B" --repeat 3
+```
+
+Each trial uses a fresh temporary collection and checks the number of notes, the destination
+deck, the card fields and the tag. The CLI prints one JSON record per trial with the result,
+elapsed time and Langfuse trace ID. Langfuse receives the `expected_note_created` score. When
+image search runs, the image validator records its verdict separately.
+
+Codex or Claude Code can review a synthetic run as an external evaluator. Use the printed trace ID
+to attach a separate score such as `answer_matches_collection` after reviewing the answer against the
+benchmark result. See the [Langfuse Scores API](https://langfuse.com/docs/evaluation/evaluation-methods/scores-via-sdk).

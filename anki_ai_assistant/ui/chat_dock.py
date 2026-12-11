@@ -128,7 +128,7 @@ class ChatDock(QDockWidget):
         self.set_context(None)
         self._render(to_bottom=True)
         self._set_busy(True)
-        runner.submit(task_with_context(task, context))
+        runner.submit(task_with_context(task, context), telemetry_settings=self._config().get("langfuse"))
 
     def stop(self) -> None:
         if self._busy():

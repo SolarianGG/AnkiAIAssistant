@@ -14,6 +14,8 @@ from smolagents.models import ChatMessage, ChatMessageToolCall, ChatMessageToolC
 
 from .config import ConfigError
 from .history import is_native, native_to_dict
+from .logs import short
+from .telemetry import capture_content, observation, update
 
 
 class ProviderError(Exception):
@@ -87,6 +89,39 @@ def _message_key(message: Any) -> str:
     return f"{getattr(message, 'role', None)}:{getattr(message, 'content', None)}:{getattr(message, 'tool_calls', None)}"
 
 
+def _text_excerpt(content):
+    if isinstance(content, list):
+        content = "\n".join(part["text"] for part in content if isinstance(part, dict)
+                            and part.get("type") == "text" and isinstance(part.get("text"), str))
+    return short(content) if isinstance(content, str) and content else None
+
+
+def _generation_input(messages, tools):
+    latest = None
+    for message in reversed(messages):
+        if isinstance(message, dict):
+            role, content = message.get("role"), message.get("content")
+        else:
+            role, content = message.role, message.content
+        if role == "system":
+            continue
+        text = _text_excerpt(content)
+        if text:
+            latest = {"role": role, "text": text}
+            break
+    return {"message_count": len(messages), "latest_text": latest, "available_tools": tools}
+
+
+def _generation_output(response):
+    return {
+        "text": _text_excerpt(response.content),
+        "tool_calls": [
+            {"name": call.function.name, "arguments": short(call.function.arguments, 500)}
+            for call in (response.tool_calls or [])[:8]
+        ],
+    }
+
+
 class AssistantModel(OpenAIServerModel):
     """OpenAIServerModel that copes with the quirks of free and local models."""
 
@@ -133,10 +168,17 @@ class AssistantModel(OpenAIServerModel):
         return completion_kwargs
 
     def generate(self, messages, *args, **kwargs):
-        response = super().generate(messages, *args, **kwargs)
+        role = getattr(self, "telemetry_role", "model")
         tools = tuple(sorted(t.name for t in kwargs.get("tools_to_call_from") or []))
-        self._check_context(messages, response.token_usage.input_tokens if response.token_usage else None, tools)
-        return response
+        capture = capture_content()
+        with observation(role, as_type="generation", model=self.model_id,
+                         input=_generation_input(messages, tools) if capture else None) as span:
+            response = super().generate(messages, *args, **kwargs)
+            usage = response.token_usage
+            update(span, output=_generation_output(response) if span is not None and capture else None,
+                   usage_details={"input": usage.input_tokens, "output": usage.output_tokens} if usage else None)
+            self._check_context(messages, usage.input_tokens if usage else None, tools)
+            return response
 
     def _check_context(self, messages: list, prompt_tokens: int | None, tools: tuple = ()) -> None:
         """Fail clearly when the server cut the conversation to fit the model's context window.
@@ -229,7 +271,7 @@ def build_model(config: dict[str, Any], role: str) -> AssistantModel:
     # Provider-specific request fields, e.g. OpenRouter's {"provider": {"order": ["z-ai"]}} to pick who serves the model
     if role_config.get("extra_body"):
         kwargs["extra_body"] = role_config["extra_body"]
-    return AssistantModel(
+    model = AssistantModel(
         model_id=model_id,
         api_base=provider["api_base"],
         api_key=api_key,
@@ -237,3 +279,5 @@ def build_model(config: dict[str, Any], role: str) -> AssistantModel:
         client_kwargs={"timeout": float(config["llm_timeout"]), "max_retries": int(config["llm_max_retries"])},
         **kwargs,
     )
+    model.telemetry_role = role
+    return model

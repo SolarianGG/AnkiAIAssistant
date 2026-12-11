@@ -10,6 +10,7 @@
   },
   "profile_name": "",
   "profiles": [],
+  "langfuse": {"base_url": "", "public_key": "", "secret_key": "", "capture_content": false},
   "openserp_base_url": "",
   "tavily_api_key": "",
   "llm_timeout": 180,

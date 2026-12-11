@@ -11,6 +11,7 @@ from smolagents.memory import FinalAnswerStep
 from smolagents.utils import AgentMaxStepsError
 
 from .logs import log, log_step, short
+from .telemetry import finish_request, trace_request, update
 
 
 class RunnerBusy(Exception):
@@ -51,11 +52,12 @@ class AgentRunner:
     def busy(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def submit(self, task: str) -> None:
+    def submit(self, task: str, *, telemetry_settings: dict | None = None) -> None:
         if self.busy:
             raise RunnerBusy("The assistant is still working on the previous request.")
         self._stop_requested.clear()
-        self._thread = threading.Thread(target=self._run, args=(task,), name="AIAssistantAgent", daemon=True)
+        self._thread = threading.Thread(target=self._run, args=(task, telemetry_settings),
+                                        name="AIAssistantAgent", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
@@ -91,7 +93,11 @@ class AgentRunner:
         steps = getattr(getattr(self._agent, "memory", None), "steps", None) or []
         return bool(steps) and isinstance(getattr(steps[-1], "error", None), AgentMaxStepsError)
 
-    def _run(self, task: str) -> None:
+    def _run(self, task: str, telemetry_settings: dict | None = None) -> None:
+        with trace_request(task, "anki", settings=telemetry_settings, continued=self._has_history) as trace:
+            self._run_request(task, trace)
+
+    def _run_request(self, task: str, trace) -> None:
         # In full: the request is what the whole run is checked against
         log.info("request (%s dialog): %s", "continued" if self._has_history else "new", task)
         try:
@@ -104,8 +110,11 @@ class AgentRunner:
                 self._agent.model = fresh.model
                 self._agent.managed_agents = fresh.managed_agents
                 self._agent.max_steps = fresh.max_steps
+                self._agent.profile_name = getattr(fresh, "profile_name", "")
                 self._models_changed = False
+            update(trace, metadata={"profile": getattr(self._agent, "profile_name", "")})
             if self._stop_requested.is_set():
+                finish_request(trace, "stopped")
                 self._on_stopped()
                 return
             answer = None
@@ -118,13 +127,16 @@ class AgentRunner:
                     log_step(event)
                     self._on_event(event)
             log.info("answer: %s", short(answer))
+            finish_request(trace, "max_steps" if self._max_steps_reached() else "completed", answer)
             self._on_done(answer)
         except Exception as e:
             # smolagents raises a plain AgentError on interrupt, so tell it apart by our own flag
             if self._stop_requested.is_set():
                 log.info("stopped by the user")
+                finish_request(trace, "stopped")
                 self._on_stopped()
             else:
                 log.exception("request failed")
+                finish_request(trace, "failed", error_type=type(e).__name__)
                 self._on_error(e)
 

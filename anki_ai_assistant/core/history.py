@@ -14,12 +14,22 @@ from typing import Any
 from smolagents.memory import ActionStep
 from smolagents.models import ChatMessage, ChatMessageToolCall, ChatMessageToolCallFunction, MessageRole
 
+from .telemetry import observation, payload, update
+
 # Kept in ChatMessage.raw: smolagents' message roles have no "tool" role and no tool_call_id
 NATIVE = "native_tool_history"
 
 
 class NativeToolHistory:
     """Mixin for a ToolCallingAgent: keeps each call's own result and sends the history as native tool calls."""
+
+    def execute_tool_call(self, tool_name, arguments):
+        kind = "agent" if tool_name in self.managed_agents else "tool"
+        name = tool_name if tool_name in self.tools or kind == "agent" else "unknown_tool"
+        with observation(name, as_type=kind, input=payload(arguments)) as span:
+            result = super().execute_tool_call(tool_name, arguments)
+            update(span, output=payload(result))
+            return result
 
     def process_tool_calls(self, chat_message, memory_step):
         # smolagents joins the results of all calls of a step into one text: keep each call's own result

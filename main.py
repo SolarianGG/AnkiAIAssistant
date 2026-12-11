@@ -23,6 +23,7 @@ from anki_ai_assistant.anki_api.tools_read import read_tools
 from anki_ai_assistant.anki_api.tools_write import write_tools
 from anki_ai_assistant.core.agent import build_agent
 from anki_ai_assistant.core.config import load_config
+from anki_ai_assistant.core.telemetry import finish_request, flush, trace_request
 
 ROOT = Path(__file__).resolve().parent
 ADDON_DIR = ROOT / "anki_ai_assistant"
@@ -70,9 +71,16 @@ def main():
         tools = read_tools(service) + write_tools(service, DOWNLOAD_DIR) + destructive_tools(service)
         agent = build_agent(load_config(user_config()), tools=tools, download_dir=DOWNLOAD_DIR, cache_dir=CACHE_DIR,
                             verbosity_level=LogLevel.INFO)
-        print(agent.run(" ".join(args.task) or DEFAULT_TASK))
+        task = " ".join(args.task) or DEFAULT_TASK
+        with trace_request(task, "cli", profile=agent.profile_name) as trace:
+            result = agent.run(task, return_full_result=True)
+            finish_request(trace, "completed" if result.state == "success" else "max_steps", result.output)
+        print(result.output)
+        if trace is not None:
+            print(f"Langfuse trace ID: {trace.trace_id}")
     finally:
         col.close()
+        flush()
 
 
 if __name__ == "__main__":

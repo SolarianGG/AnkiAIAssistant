@@ -14,6 +14,7 @@ from smolagents.models import ChatMessage, MessageRole
 
 from ..core.history import NativeToolHistory
 from ..core.logs import log, log_step, short
+from ..core.telemetry import observation, payload, score, update
 from .download import DownloadFileTool
 from .net import WebCache
 from .search import OpenSERPWebPageSearchTool, TavilyImageSearchTool, WebImageSearchTool
@@ -217,16 +218,19 @@ def make_image_validator(model: Model, download_dir: Path, tavily_enabled: bool 
         # Not agent.task: that is the whole searcher prompt, and with it the model describes the image
         # instead of giving a verdict
         task = getattr(agent, "manager_task", None) or word
-        response = model.generate([ChatMessage(role=MessageRole.USER, content=[
-            {"type": "image", "image": image},
-            {"type": "text", "text": VALIDATOR_PROMPT.format(task=task)},
-        ])], response_format=VERDICT_FORMAT)
-        text = response.content if isinstance(response.content, str) else str(response.content)
-        try:
-            answer = json.loads(text)
-            verdict, reason = answer["verdict"], answer["reason"]
-        except (json.JSONDecodeError, KeyError, TypeError):
-            verdict, reason = "NO", f"unreadable validator answer {text.strip()[:200]!r}"
+        with observation("image_validation", as_type="evaluator", input=payload(task)) as span:
+            response = model.generate([ChatMessage(role=MessageRole.USER, content=[
+                {"type": "image", "image": image},
+                {"type": "text", "text": VALIDATOR_PROMPT.format(task=task)},
+            ])], response_format=VERDICT_FORMAT)
+            text = response.content if isinstance(response.content, str) else str(response.content)
+            try:
+                answer = json.loads(text)
+                verdict, reason = answer["verdict"], answer["reason"]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                verdict, reason = "NO", f"unreadable validator answer {text.strip()[:200]!r}"
+            update(span, metadata={"accepted": verdict == "YES"}, output=payload(reason))
+            score(span, "image_validator_accepted", verdict == "YES")
         log.info("validator %s for %r, %s: %s", verdict, task, path, short(reason, 500))
         if verdict != "YES":
             raise ValueError(f"Image validator rejected '{path}' for '{word}': {reason}. "
