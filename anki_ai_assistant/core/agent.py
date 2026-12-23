@@ -54,6 +54,9 @@ class AssistantAgent(NativeToolHistory, ToolCallingAgent):
     request_writes = 0
 
     def run(self, *args, **kwargs):
+        searcher = self.managed_agents.get("image_searcher")
+        if searcher is not None:
+            searcher.reset_limits()
         self.request_writes = 0
         self._failed_calls: dict[str, int] = {}
         self._invalid_calls: dict[str, int] = {}
@@ -163,6 +166,11 @@ def build_agent(config: dict[str, Any], tools: list[Tool], download_dir: Path, c
         max_steps=int(config["roles"]["manager"].get("max_steps", 20)),
         verbosity_level=verbosity_level,
     )
+    # smolagents defaults to a free-form task, which changes on every retry.
+    agent.managed_agents["image_searcher"].inputs = {
+        "word": {"type": "string", "description": "Exact original word or phrase only. Never translate or rephrase."},
+        "meaning": {"type": "string", "description": "English meaning and context.", "nullable": True},
+    }
     agent.profile_name = profile_label(current_profile(config))
     return agent
 

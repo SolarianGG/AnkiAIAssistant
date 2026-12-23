@@ -21,8 +21,9 @@ Rules:
   Do this even if the request specifically mentions adding pronunciation. Skip the picture if the user asks
   for no image or explicitly limits the new note to other fields. For an existing note, change only the
   requested fields, including any fields intentionally covered by an editor enrichment request.
-- Before adding the new note, call image_searcher once per word with the intended meaning and its English
-  translation. Store the returned image_path with store_media and put the returned HTML in the image field
+- Before adding the new note, call image_searcher once per word with word set to the exact original word
+  and meaning set to its English translation and context. Never retry a skipped image or search for it
+  through another tool. Continue with the remaining fields and words. Store the returned image_path with store_media and put the returned HTML in the image field
   in the same add_notes call as the other fields. If the image search or storage fails, add the rest of the
   note and say that the image is missing and why.
 - For grammar (gender, plural, forms), IPA, pronunciation and example sentences call dictionary_lookup instead of

@@ -1,5 +1,6 @@
 """Web and image search through Wikimedia and optional OpenSERP and Tavily services."""
 
+from time import monotonic
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -14,6 +15,20 @@ COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 TAVILY_API = "https://api.tavily.com/search"
 # Big enough for a card; store_media shrinks it further
 IMAGE_WIDTH = 800
+
+
+class SearchCooldown:
+    """Shared by page and image lookups against the same service."""
+
+    def __init__(self):
+        self.retry_at = 0.0
+
+    def available(self):
+        return monotonic() >= self.retry_at
+
+    def pause(self, service):
+        self.retry_at = monotonic() + 300
+        log.warning("%s unavailable, skipping requests for 5 minutes", service)
 
 
 def _clean(url: str) -> str:
@@ -75,14 +90,15 @@ class WebImageSearchTool(Tool):
     # A list of dicts instead of formatted text: agents index results as dicts and waste steps parsing text
     output_type = "array"
 
-    def __init__(self, cache: WebCache, openserp: Any = None, **kwargs):
+    def __init__(self, cache: WebCache, openserp: Any = None, cooldown: SearchCooldown | None = None, **kwargs):
         super().__init__(**kwargs)
         self.cache = cache
         self.openserp = openserp
+        self.cooldown = cooldown or SearchCooldown()
 
     def forward(self, query: str, limit: int | None = None) -> list[dict]:
         limit = max(1, min(limit or 5, 10))
-        if self.openserp is not None:
+        if self.openserp is not None and self.cooldown.available():
             try:
                 # Google image search hits captchas and DuckDuckGo times out on self-hosted OpenSERP
                 resp = self.openserp.mega_image(engines=["bing", "yandex"], text=query, limit=limit, mode="balanced")
@@ -92,6 +108,7 @@ class WebImageSearchTool(Tool):
                     return results
                 log.info("OpenSERP found no images for %r: searching Wikimedia", query)
             except Exception as e:
+                self.cooldown.pause("OpenSERP")
                 # OpenSERP is often not running: Wikimedia needs no server of its own.
                 # The model sees only the Wikimedia results, so the failure is visible in the log alone
                 log.warning("OpenSERP image search failed for %r (%s: %s): searching Wikimedia",
@@ -110,6 +127,7 @@ class TavilyImageSearchTool(Tool):
         super().__init__(**kwargs)
         self.cache = cache
         self.api_key = api_key
+        self.cooldown = SearchCooldown()
 
     def forward(self, query: str, limit: int | None = None) -> list[dict]:
         limit = max(1, min(limit or 5, 10))
@@ -119,6 +137,8 @@ class TavilyImageSearchTool(Tool):
         if cached is not None:
             return cached
 
+        if not self.cooldown.available():
+            return []
         try:
             response = httpx.post(
                 TAVILY_API,
@@ -130,8 +150,11 @@ class TavilyImageSearchTool(Tool):
             response.raise_for_status()
             images = response.json()["images"]
         except httpx.HTTPStatusError as e:
+            if e.response.status_code in (401, 402, 403, 429) or e.response.status_code >= 500:
+                self.cooldown.pause("Tavily")
             raise RuntimeError(f"Tavily image search failed (HTTP {e.response.status_code}).") from None
         except (httpx.RequestError, ValueError, KeyError, TypeError):
+            self.cooldown.pause("Tavily")
             raise RuntimeError("Tavily image search could not retrieve a valid response.") from None
         if not isinstance(images, list):
             raise RuntimeError("Tavily image search returned an invalid images list.")
@@ -159,17 +182,21 @@ class OpenSERPWebPageSearchTool(Tool):
     }
     output_type = "string"
 
-    def __init__(self, client: Any, **kwargs):
+    def __init__(self, client: Any, cooldown: SearchCooldown | None = None, **kwargs):
         super().__init__(**kwargs)
         self.client = client
+        self.cooldown = cooldown or SearchCooldown()
 
     def forward(self, query: str, limit: int | None = None) -> str:
+        if not self.cooldown.available():
+            return "OpenSERP unavailable. Skip page search."
         from openserp import SERPError
 
         try:
             resp = self.client.mega_search(engines=["google", "duckduckgo"], text=query, limit=limit or 5,
                                            mode="balanced")
-        except SERPError as e:
+        except (SERPError, httpx.HTTPError, OSError) as e:
+            self.cooldown.pause("OpenSERP")
             return f"Search error: {e}"
 
         if not resp.results:

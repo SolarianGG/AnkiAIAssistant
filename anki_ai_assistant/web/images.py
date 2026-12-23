@@ -4,6 +4,9 @@ import base64
 import importlib.resources
 import json
 import threading
+from concurrent.futures import Future, wait
+from contextvars import copy_context
+from time import monotonic
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -20,7 +23,10 @@ from ..core.logs import log, log_step, short
 from ..core.telemetry import observation, payload, score, update
 from .download import DownloadFileTool
 from .net import WebCache
-from .search import OpenSERPWebPageSearchTool, TavilyImageSearchTool, WebImageSearchTool
+from .search import OpenSERPWebPageSearchTool, SearchCooldown, TavilyImageSearchTool, WebImageSearchTool
+
+WORD_TIMEOUT = 60
+MAX_ATTEMPTS = 2
 
 SEARCHER_INSTRUCTIONS = """You are a web image search agent. You get ONE word or concept and must find a picture that clearly depicts it.
 1. Call web_image_search with ONLY the English translation, e.g. query='dog' for 'Hund (dog)'.
@@ -51,7 +57,7 @@ If you cannot find a suitable image, call final_answer with word and error="<wha
 
 SEARCHER_DESCRIPTION = (
     "Finds, downloads and validates an image for ONE word. Pass the word and its English translation, "
-    "e.g. task='Hund (dog)'; call once per word. Returns a dict (not text) with 'word', 'image_url' and "
+    "e.g. word='Hund', meaning='dog'. Never retry a skipped word. Returns a dict with 'word', 'image_url' and "
     "'image_path' (a local file to store in the collection media), or with 'word' and 'error'."
 )
 
@@ -103,14 +109,73 @@ class DictManagedAgent(NativeToolHistory, ToolCallingAgent):
         super().__init__(*args, **kwargs)
         self._call_lock = threading.Lock()
 
-    def __call__(self, task: str, **kwargs):
+        self.reset_limits()
+        self._pending = None
+
+    def reset_limits(self):
+        self._limits = {}
+
+    def __call__(self, word: str | None = None, meaning: str | None = None, **kwargs):
+        # Standalone callers also use the original smolagents task="Hund (dog)" API.
+        task = word or kwargs.pop("task", "")
+        if not task.strip():
+            raise ValueError("Provide the original word or phrase.")
+        # Parallel calls queue here. Waiting for another word does not spend a new word's minute.
         with self._call_lock:
-            # Kept for the image validator, which needs the word as the manager asked it
-            self.manager_task = task
-            log.info("%s task: %s", self.name, task)
-            full_task = populate_template(self.prompt_templates["managed_agent"]["task"],
-                                          variables=dict(name=self.name, task=task))
-            result = self.run(full_task, **kwargs)
+            key = " ".join(task.partition("(")[0].casefold().split()) or task.casefold()
+            attempts, deadline = self._limits.get(key, (0, monotonic() + WORD_TIMEOUT))
+            if monotonic() >= deadline:
+                return self._skip(task, "Time limit reached")
+            if attempts >= MAX_ATTEMPTS:
+                return self._skip(task, "Attempt limit reached")
+            self._limits[key] = attempts + 1, deadline
+            # A timed-out HTTP request may still be unwinding. Never share agent memory with it.
+            if self._pending and not self._pending.done():
+                wait([self._pending], timeout=max(0, deadline - monotonic()))
+                if not self._pending.done() or monotonic() >= deadline:
+                    return self._skip(task, "Previous search still busy")
+
+            query = f"{task} ({meaning})" if meaning else task
+            future = self._pending = Future()
+
+            def run_search():
+                try:
+                    future.set_result(self._search(query, **kwargs))
+                except Exception as exc:
+                    future.set_exception(exc)
+
+            threading.Thread(target=copy_context().run, args=(run_search,), daemon=True).start()
+            wait([future], timeout=max(0, deadline - monotonic()))
+            if not future.done() or monotonic() >= deadline:
+                self.interrupt()
+                return self._skip(task, "Time limit reached")
+            answer = future.result()
+            if "error" in answer and attempts + 1 >= MAX_ATTEMPTS:
+                return self._skip(task, answer["error"])
+            return answer
+
+    def process_tool_calls(self, chat_message, memory_step):
+        # An in-flight model response can arrive after interrupt(). Discard its tool calls.
+        if self.interrupt_switch:
+            raise TimeoutError("Image search interrupted")
+        yield from super().process_tool_calls(chat_message, memory_step)
+
+    def provide_final_answer(self, task):
+        if self.interrupt_switch:
+            raise TimeoutError("Image search interrupted")
+        return super().provide_final_answer(task)
+
+    def _skip(self, task, reason):
+        log.info("Skipping image for %r: %s", task, reason)
+        return {"word": task, "skipped": True,
+                "error": f"{reason}. Skip this image. Do not retry. Continue with the remaining fields and words."}
+
+    def _search(self, task, **kwargs):
+        self.manager_task = task
+        log.info("%s task: %s", self.name, task)
+        full_task = populate_template(self.prompt_templates["managed_agent"]["task"],
+                                      variables=dict(name=self.name, task=task))
+        result = self.run(full_task, **kwargs)
         answer = result.output if isinstance(result, RunResult) else result
         if isinstance(answer, str):
             try:
@@ -239,7 +304,8 @@ def make_image_validator(model: Model, download_dir: Path, tavily_enabled: bool 
             # Let the searcher give up and report to the manager instead of looping until max_steps,
             # but only after it really tried: models give up with an invented reason before any download
             calls = _tool_calls(memory)
-            if tavily_enabled and TavilyImageSearchTool.name not in calls:
+            tavily = getattr(agent, "tools", {}).get(TavilyImageSearchTool.name)
+            if tavily_enabled and (not tavily or tavily.cooldown.available()) and TavilyImageSearchTool.name not in calls:
                 if "download_file" in calls or "web_image_search" in calls:
                     raise ValueError("Try tavily_image_search before giving up. Download and submit a usable result.")
             if "download_file" in calls or calls.count("web_image_search") >= GIVE_UP_AFTER_SEARCHES:
@@ -288,13 +354,14 @@ def build_image_searcher(model: Model, validator_model: Model, download_dir: Pat
                          tavily_api_key: str = "") -> DictManagedAgent:
     """Try Wikimedia or OpenSERP first, with Tavily available as a fallback."""
     tools: list[Tool] = []
+    cooldown = SearchCooldown()
     client = None
     if openserp_base_url:
         from openserp import OpenSERP
 
         client = OpenSERP(base_url=openserp_base_url)
-        tools.append(OpenSERPWebPageSearchTool(client))
-    tools += [WebImageSearchTool(cache, client), DownloadFileTool(download_dir), SearcherFinalAnswerTool()]
+        tools.append(OpenSERPWebPageSearchTool(client, cooldown))
+    tools += [WebImageSearchTool(cache, client, cooldown), DownloadFileTool(download_dir), SearcherFinalAnswerTool()]
     tavily_api_key = tavily_api_key.strip()
     instructions = SEARCHER_INSTRUCTIONS
     if tavily_api_key:

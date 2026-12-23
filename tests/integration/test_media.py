@@ -142,7 +142,7 @@ def test_card_with_verified_image_and_pronunciation(media_agent, col, tmp_path, 
         return "add_notes", {"deck": "Default", "notes": [note]}
 
     agent, history = media_agent(search, [
-        ("image_searcher", {"task": TASK}),
+        ("image_searcher", {"word": "Hund", "meaning": "dog"}),
         ("dictionary_lookup", {"word": "Hund", "language": "de"}),
         store_image,
         store_audio,

@@ -448,6 +448,8 @@ def test_searcher_out_of_steps_reports_its_real_errors():
     class Fake(DictManagedAgent):
         def __init__(self):
             self._call_lock = threading.Lock()
+            self.reset_limits()
+            self._pending = None
             self.name = "image_searcher"
             self.prompt_templates = {"managed_agent": {"task": "{{task}}"}}
             self.memory = SimpleNamespace(steps=[SimpleNamespace(error="403 Forbidden for car.jpg"),
@@ -461,6 +463,74 @@ def test_searcher_out_of_steps_reports_its_real_errors():
     answer = Fake()("voiture (car)")
     assert answer["word"] == "voiture (car)" and "used all its steps" in answer["error"]
     assert "403 Forbidden" in answer["error"] and "a toy" in answer["error"] and "I used the tool" not in answer["error"]
+
+
+def test_image_search_limits_per_word_and_request(monkeypatch, tmp_path):
+    from anki_ai_assistant.web import images
+
+    agent = images.build_image_searcher(SimpleNamespace(model_id="m"), None, tmp_path, WebCache(None), 12, -1)
+    calls = []
+    monkeypatch.setattr(agent, "_search", lambda task: calls.append(task) or {"error": "No match"})
+    now = 0
+    monkeypatch.setattr(images, "monotonic", lambda: now)
+    assert not agent("zachowanie", meaning="behavior").get("skipped")
+    assert agent(" ZACHOWANIE ", meaning="conduct")["skipped"]
+    assert agent("zachowanie (manners)")["skipped"]
+    assert len(calls) == 2
+    agent.reset_limits()
+    assert not agent("zachowanie").get("skipped")
+    now = 60
+    assert agent("zachowanie")["skipped"]
+    assert not agent("Hund").get("skipped")
+    assert len(calls) == 4
+
+
+def test_image_timeout_returns_before_blocked_call(monkeypatch, tmp_path):
+    from threading import Event
+    from anki_ai_assistant.web import images
+
+    agent = images.build_image_searcher(SimpleNamespace(model_id="m"), None, tmp_path, WebCache(None), 12, -1)
+    release = Event()
+    monkeypatch.setattr(images, "WORD_TIMEOUT", 0.1)
+    monkeypatch.setattr(agent, "_search", lambda task: release.wait(5) or {"error": "late"})
+    try:
+        start = time.monotonic()
+        assert agent("zachowanie")["skipped"]
+        assert agent.interrupt_switch
+        assert time.monotonic() - start < 2
+    finally:
+        release.set()
+        agent._pending.result(timeout=2)
+
+
+def test_search_cooldowns(monkeypatch):
+    from unittest.mock import Mock
+    import httpx
+    from anki_ai_assistant.web import search
+
+    now = 0
+    monkeypatch.setattr(search, "monotonic", lambda: now)
+    monkeypatch.setattr(search, "wikimedia_images", lambda *args: ["fallback"])
+    client = Mock()
+    client.mega_image.side_effect = httpx.ConnectError("offline")
+    images = WebImageSearchTool(WebCache(None), client)
+    pages = search.OpenSERPWebPageSearchTool(client, images.cooldown)
+    assert images(query="a") == images(query="b") == ["fallback"]
+    assert "unavailable" in pages(query="c")
+    client.mega_image.assert_called_once()
+    client.mega_search.assert_not_called()
+    post = Mock(return_value=httpx.Response(403, request=httpx.Request("POST", TAVILY_API)))
+    monkeypatch.setattr(httpx, "post", post)
+    tavily = TavilyImageSearchTool(WebCache(None), "test")
+    with pytest.raises(RuntimeError, match="403"):
+        tavily(query="a")
+    assert tavily(query="b") == []
+    post.assert_called_once()
+    now = 300
+    assert images(query="c") == ["fallback"]
+    with pytest.raises(RuntimeError, match="403"):
+        tavily(query="c")
+    assert post.call_count == client.mega_image.call_count == 2
 
 
 def test_searcher_steps_and_validator_verdicts_are_logged(tmp_path):

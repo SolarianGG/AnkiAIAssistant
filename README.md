@@ -103,6 +103,11 @@ Example requests:
       `TAVILY_API_KEY` in the environment. Saved changes take effect in a new chat dialog.
 4. Open the chat with **Tools > AI Assistant**.
 
+Each word gets up to two image searches within 60 seconds of its first search per user request.
+If either limit is reached, the assistant skips the picture and continues with the other fields and words.
+When OpenSERP is unavailable, both page and image searches bypass it for five minutes.
+Wikimedia remains available. Tavily has its own five-minute pause for connection, access or server errors.
+
 All settings are described in [`anki_ai_assistant/config.md`](anki_ai_assistant/config.md), which Anki also
 shows next to the config. API keys are stored in plain text in Anki's add-on folder.
 
