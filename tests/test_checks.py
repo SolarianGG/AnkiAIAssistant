@@ -95,16 +95,48 @@ def test_the_check_is_shown_in_the_chat_as_a_note_not_an_error(service, tmp_path
     assert describe_error(errors[0]).startswith("↩ The collection was not changed")
 
 
+def test_extra_arguments_are_removed_before_reading_decks(col, service, tmp_path):
+    col.decks.id("01. Rzeczowniki")
+    agent, model = make_agent(service, tmp_path, [
+        ("list_decks", {"deck": "01. Rzeczowniki"}),
+        ("final_answer", {"answer": "Found."}),
+        ("final_answer", {"answer": "Found."}),
+    ])
+    assert agent.run("Find the deck") == "Found."
+    assert '"arguments": {}' in model.prompts[1]
+    assert "01. Rzeczowniki" in model.prompts[1] and "Error:" not in model.prompts[1]
+
+
+def test_changing_invalid_arguments_cannot_bypass_limit(col, service, tmp_path):
+    from anki_ai_assistant.core.agent import RepeatedCallError
+
+    agent, _ = make_agent(service, tmp_path, [
+        ("create_deck", {"name": "German", key: "x"}) for key in ("limit", "dummy", "blank")
+    ])
+    with pytest.raises(RepeatedCallError, match="invalid arguments for create_deck 3 times"):
+        agent.run("Create a deck")
+    assert col.decks.id_for_name("German") is None
+
+
+def test_success_resets_validation_failures(service, tmp_path):
+    invalid = ("search_notes", {"wrong": "x"})
+    done = ("final_answer", {"answer": "Done."})
+    agent, _ = make_agent(service, tmp_path, [
+        invalid, invalid, ("search_notes", {"query": ""}), invalid, done, done,
+    ])
+    assert agent.run("Search") == "Done."
+
+
 def test_a_wrong_call_stays_next_to_its_error_with_the_valid_arguments(service, tmp_path):
     agent, model = make_agent(service, tmp_path, [
-        ("list_decks", {"limit": "10"}),
-        ("list_decks", {}),
+        ("search_notes", {"deck": "German"}),
+        ("search_notes", {"query": "deck:German"}),
         ("final_answer", {"answer": "One deck."}),
         ("final_answer", {"answer": "One deck."}),
     ])
     assert agent.run("What decks?") == "One deck."
     prompt = model.prompts[1]
-    assert '"arguments": {"limit": "10"}' in prompt and "list_decks takes no arguments" in prompt
+    assert '"arguments": {"deck": "German"}' in prompt and "search_notes takes only these arguments" in prompt
 
 
 def test_the_history_goes_to_the_api_as_native_tool_calls(service, tmp_path):
@@ -114,8 +146,13 @@ def test_the_history_goes_to_the_api_as_native_tool_calls(service, tmp_path):
         ("final_answer", {"answer": "One deck."})])
     agent.run("What decks?")
     tools = list(agent.tools.values())
-    api = AssistantModel._prepare_completion_kwargs(
-        model, messages=agent.write_memory_to_messages(), tools_to_call_from=tools)["messages"]
+    history = agent.write_memory_to_messages()
+    for messages in (history[:2], history):
+        request = model._prepare_completion_kwargs(messages=messages, tools_to_call_from=tools)
+        schemas = {t["function"]["name"]: t["function"]["parameters"] for t in request["tools"]}
+        assert schemas["list_decks"]["properties"] == {}
+        assert all(schema["additionalProperties"] is False for schema in schemas.values())
+    api = request["messages"]
     assert "Calling tools" not in json.dumps(api, default=str)
     roles = [m["role"] for m in api]
     assert roles[:2] == ["system", "user"] and roles[2:6] == ["assistant", "tool", "assistant", "tool"]

@@ -14,7 +14,7 @@ from smolagents.models import ChatMessage, ChatMessageToolCall, ChatMessageToolC
 
 from .config import ConfigError
 from .history import is_native, native_to_dict
-from .logs import short
+from .logs import log, short
 from .telemetry import capture_content, observation, update
 
 
@@ -143,6 +143,16 @@ class AssistantModel(OpenAIServerModel):
         return client
 
     def _prepare_completion_kwargs(self, messages, *args, **kwargs):
+        completion = self._prepare_history(messages, *args, **kwargs)
+        # Match smolagents' argument validation. Nested objects (e.g. note fields)
+        # still accept dynamic keys.
+        for tool in completion.get("tools") or []:
+            parameters = tool.get("function", {}).get("parameters")
+            if parameters is not None:
+                parameters["additionalProperties"] = False
+        return completion
+
+    def _prepare_history(self, messages, *args, **kwargs):
         """Messages of the native tool history (core/history.py) go to the API as they are; smolagents' cleaning
         knows no "tool" role and would merge them. The other messages are cleaned by smolagents in runs."""
         if not any(is_native(message) for message in messages):
@@ -169,6 +179,8 @@ class AssistantModel(OpenAIServerModel):
 
     def generate(self, messages, *args, **kwargs):
         role = getattr(self, "telemetry_role", "model")
+        log.info("Model request role=%s provider=%s model=%s", role, getattr(self, "provider_name", "unknown"),
+                 self.model_id)
         tools = tuple(sorted(t.name for t in kwargs.get("tools_to_call_from") or []))
         capture = capture_content()
         with observation(role, as_type="generation", model=self.model_id,
@@ -280,4 +292,7 @@ def build_model(config: dict[str, Any], role: str) -> AssistantModel:
         **kwargs,
     )
     model.telemetry_role = role
+    model.provider_name = provider_name
+    if role == "validator":
+        model.validator_api_type = role_config.get("api_type", "auto")
     return model

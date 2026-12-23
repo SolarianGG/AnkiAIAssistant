@@ -51,6 +51,7 @@ Example requests:
     <td align="center"><em>chien - dog, IPA, a picture and an example sentence</em></td>
     <td align="center"><em>maison - house, IPA, a picture and an example sentence</em></td>
   </tr>
+
   <tr>
     <td><img src="images/example_card_1.png" width="400"/></td>
     <td><img src="images/example_card_2.png" width="400"/></td>
@@ -75,6 +76,11 @@ Example requests:
     - The **assistant** (manager) needs a model that handles tool calling well; a cloud model is recommended.
       Small local models (around 9B) work for simple requests but make mistakes with 25 tools.
     - The **image checker** (validator) needs a model with image input, e.g. `qwen3.5:9b` in Ollama.
+      For Perplexity Decider, select **openrouter** in **Image check**, enter
+      `perplexity/pplx-decider-v1.3:free` or `perplexity/pplx-decider-flash-v1.3:free`, save and start a new dialog.
+      The add-on sends a thumbnail and three questions in one [Decisions API](https://openrouter.ai/blog/announcements/decisions-api-v1/) request.
+      Relevance, a recognizable typical subject and visual simplicity must each score at least 0.5.
+      The log shows all three probabilities. Chat reasoning settings do not apply to Decider.
 
 ## Installing
 
@@ -83,7 +89,16 @@ Example requests:
 3. Open **Tools > Add-ons > AI Assistant > Config** (or the ⚙ button of the chat) and set:
     - **Providers:** the API base (ending with `/v1`) and the key of each provider, e.g. OpenRouter
       `https://openrouter.ai/api/v1`, Ollama `http://localhost:11434/v1`;
-    - **Models:** the provider and the model of each role.
+    - **Models:** select a provider for each role. Enter a model ID or pick an OpenRouter suggestion.
+      **Free only** is the default. **Free + low cost** includes base rates up to $0.50 per million input
+      tokens and $2 per million output tokens. The list shows input / output prices in USD.
+      Rates can change. The filter only affects suggestions and never replaces a saved model.
+      Assistant and image search suggestions require tools. Image check suggestions require image input
+      and either structured chat output or Decisions. A Decisions model must support `noul` questions.
+      **API type → Auto** checks the public OpenRouter catalog and uses Chat Completions on other servers.
+      Pick **Chat Completions** or **Decisions** to override this per profile.
+      The catalog is cached for 24 hours under `user_files`. **Refresh models** bypasses the timer.
+      If offline, the last successful catalog remains available. Without a cache, select the API manually.
     - **General → Tavily API key (optional):** enables fallback image search. You can also set
       `TAVILY_API_KEY` in the environment. Saved changes take effect in a new chat dialog.
 4. Open the chat with **Tools > AI Assistant**.
@@ -135,6 +150,24 @@ wheels for Anki's Python and Windows, then zips the add-on folder without caches
   profile, so point it at a copy. It uses the add-on's config and the keys from `.env`
   (`OPENROUTER_API_KEY=...`). Confirmations are asked in the console.
 - `uv run pytest` runs the tests on temporary collections, without Anki's GUI and without network access.
+- `uv run pytest tests/integration` runs the assistant workflows separately. Scripted HTTP responses replace
+  model providers, Wikimedia and dictionary services. The manager and image searcher run with real tools on
+  a temporary collection. Both chat and Decisions validators cover first-pass acceptance and retry after rejection.
+  The offline media fixtures check file handling and card references. They do not measure image relevance or audio quality.
+
+#### Optional live media tests
+
+Run `uv run pytest tests/integration/test_live_media.py --live-media -rs` to look up the pronunciation
+of *Hund* and test image search with external services. The pronunciation check needs no model key.
+The image checks send a fixed task and downloaded images to OpenRouter and may incur charges.
+Each uses up to eight searcher steps. Set these environment variables for the checks you want to run.
+
+- `OPENROUTER_API_KEY` and `ANKI_TEST_SEARCH_MODEL` enable the searcher with a tool-calling model.
+- `ANKI_TEST_VISION_MODEL` selects a vision model with structured chat output.
+- `ANKI_TEST_DECIDER_MODEL` selects an image-capable Decisions model.
+
+Use OpenRouter model IDs. Checks with missing variables are skipped. To load variables from a local
+`.env` file, use `uv run --env-file .env pytest tests/integration/test_live_media.py --live-media -rs`.
 
 Layout:
 

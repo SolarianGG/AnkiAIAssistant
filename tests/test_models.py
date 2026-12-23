@@ -35,6 +35,26 @@ def history(*texts):
     return [ChatMessage(role=MessageRole.USER, content=text) for text in texts]
 
 
+def test_model_request_logs_role_provider_and_model_before_failure(monkeypatch, caplog):
+    from smolagents import OpenAIServerModel
+    from anki_ai_assistant.core.models import build_model
+
+    model = build_model({
+        "roles": {"manager": {"provider": "local", "model": "sample"}},
+        "providers": {"local": {"api_base": "http://localhost:1/v1", "api_key": "private-key"}},
+        "llm_timeout": 1, "llm_max_retries": 0,
+    }, "manager")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(OpenAIServerModel, "generate", fail)
+    with caplog.at_level("INFO", logger="anki_ai_assistant"), pytest.raises(RuntimeError, match="offline"):
+        model.generate(history("Hello"))
+    assert "role=manager provider=local model=sample" in caplog.text
+    assert "private-key" not in caplog.text
+
+
 def test_context_cut_by_the_server_is_an_error(model):
     from anki_ai_assistant.core.models import ContextOverflowError
 

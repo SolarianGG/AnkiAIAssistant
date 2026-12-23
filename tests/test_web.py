@@ -351,6 +351,63 @@ def test_searcher_final_answer_ignores_none_written_as_text():
     assert tool(word="dog", image_path="null", error="no image") == {"word": "dog", "error": "no image"}
 
 
+@pytest.mark.parametrize("model_id, probability", [
+    ("perplexity/pplx-decider-v1.3:free", 0.5),
+    ("perplexity/pplx-decider-flash-v1.3:free", 0.29),
+    ("~perplexity/pplx-decider-latest:free", True),
+    ("perplexity/pplx-decider-v1.3:free", None),
+    ("perplexity/pplx-decider-v1.3:free", 1.1),
+])
+def test_decider_image_validator(tmp_path, model_id, probability, monkeypatch):
+    import base64
+    import httpx
+    from anki_ai_assistant.core import catalog
+    from anki_ai_assistant.core.models import build_model
+    from anki_ai_assistant.web.images import make_image_validator
+
+    metadata = {"architecture": {"input_modalities": ["image"], "output_modalities": ["decisions"]},
+                "endpoints": ["/api/v1/decisions"]}
+    monkeypatch.setattr(catalog, "catalog", lambda: ({model_id: metadata}, False))
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        body = json.loads(request.content)
+        assert str(request.url) == "https://openrouter.ai/api/v1/decisions"
+        assert request.headers["authorization"] == "Bearer test"
+        assert body["model"] == model_id
+        assert "messages" not in body and "reasoning_effort" not in body
+        url = body["state"][0]["image_url"]["url"]
+        assert url.startswith("data:image/png;base64,")
+        assert Image.open(BytesIO(base64.b64decode(url.split(",")[1]))).size == (512, 256)
+        assert "Hund (dog)" in body["questions"]["match"]["instructions"]
+        assert all(q["type"] == "noul" for q in body["questions"].values())
+        answers = {key: {"type": "noul", "noul": 1} for key in ("match", "typical", "simple")}
+        answers["match"]["noul"] = probability
+        return httpx.Response(200, json={"answers": answers})
+
+    model = build_model({
+        "roles": {"validator": {"provider": "openrouter", "model": model_id, "reasoning_effort": "none"}},
+        "providers": {"openrouter": {"api_base": "https://openrouter.ai/api/v1", "api_key": "test"}},
+        "llm_timeout": 5, "llm_max_retries": 0,
+    }, "validator")
+    path = tmp_path / "dog.png"
+    Image.new("RGB", (1024, 512)).save(path)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model.client = model.client.with_options(http_client=client)
+        validate = make_image_validator(model, tmp_path)
+        args = ({"word": "dog", "image_path": str(path)}, None, SimpleNamespace(manager_task="Hund (dog)"))
+        if probability == 0.5:
+            assert validate(*args)
+        elif probability == 0.29:
+            with pytest.raises(ValueError, match="match=0.290.*Unmet criteria"):
+                validate(*args)
+        else:
+            with pytest.raises(RuntimeError, match="no valid probability"):
+                validate(*args)
+    assert len(requests) == 1
+
+
 def test_image_validator_wants_a_real_download_and_a_real_try(tmp_path):
     from types import SimpleNamespace
 

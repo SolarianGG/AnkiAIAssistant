@@ -1,8 +1,10 @@
 """image_searcher: a managed agent that finds, downloads and validates a picture for one word."""
 
+import base64
 import importlib.resources
 import json
 import threading
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,7 @@ from smolagents import Model, Tool, ToolCallingAgent
 from smolagents.agents import RunResult, populate_template
 from smolagents.models import ChatMessage, MessageRole
 
+from ..core.catalog import validator_api
 from ..core.history import NativeToolHistory
 from ..core.logs import log, log_step, short
 from ..core.telemetry import observation, payload, score, update
@@ -168,6 +171,52 @@ ANSWER_FORMAT_ERROR = "final_answer must be a dict with keys 'word', 'image_url'
 GIVE_UP_AFTER_SEARCHES = 3
 
 
+def _decider_verdict(model, image: Image.Image, task: str) -> tuple[str, str]:
+    """Ask independent yes/no questions in one OpenRouter Decisions request."""
+    criteria = {
+        "match": f"The image clearly illustrates the vocabulary concept '{task}'.",
+        "typical": "One typical, instantly recognizable example is the main subject. "
+                   "It is large enough to see clearly and is not a rare variant, meme or parody.",
+        "simple": "This is a single photo or illustration, free of distracting text, labels, "
+                  "screenshots, collages, grids and multi-item diagrams.",
+    }
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    log.info("Image validation via Decisions model=%s", model.model_id)
+    response = model.client.post("/decisions", cast_to=dict[str, Any], body={
+        "model": model.model_id,
+        "state": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}}],
+        "questions": {key: {"type": "noul", "instructions": text} for key, text in criteria.items()},
+    })
+    answers = response.get("answers") if isinstance(response, dict) else None
+    scores = {}
+    for key in criteria:
+        answer = answers.get(key) if isinstance(answers, dict) else None
+        value = answer.get("noul") if isinstance(answer, dict) and answer.get("type") == "noul" else None
+        if type(value) not in (float, int) or not 0 <= value <= 1:
+            raise RuntimeError(f"Decisions API returned no valid probability for '{key}'.")
+        scores[key] = value
+    failed = [criteria[key] for key, value in scores.items() if value < 0.5]
+    reason = ", ".join(f"{key}={value:.3f}" for key, value in scores.items())
+    if failed:
+        return "NO", reason + ". Unmet criteria: " + " ".join(failed)
+    return "YES", reason
+
+
+def _chat_verdict(model, image: Image.Image, task: str) -> tuple[str, str]:
+    response = model.generate([ChatMessage(role=MessageRole.USER, content=[
+        {"type": "image", "image": image},
+        {"type": "text", "text": VALIDATOR_PROMPT.format(task=task)},
+    ])], response_format=VERDICT_FORMAT)
+    text = response.content if isinstance(response.content, str) else str(response.content)
+    try:
+        answer = json.loads(text)
+        return answer["verdict"], answer["reason"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return "NO", f"unreadable validator answer {text.strip()[:200]!r}"
+
+
 def _tool_calls(memory: Any) -> list[str]:
     """Names of the tools the agent called in this run (the step being checked is not in memory yet)."""
     return [call.name for step in getattr(memory, "steps", []) for call in (getattr(step, "tool_calls", None) or [])]
@@ -219,16 +268,10 @@ def make_image_validator(model: Model, download_dir: Path, tavily_enabled: bool 
         # instead of giving a verdict
         task = getattr(agent, "manager_task", None) or word
         with observation("image_validation", as_type="evaluator", input=payload(task)) as span:
-            response = model.generate([ChatMessage(role=MessageRole.USER, content=[
-                {"type": "image", "image": image},
-                {"type": "text", "text": VALIDATOR_PROMPT.format(task=task)},
-            ])], response_format=VERDICT_FORMAT)
-            text = response.content if isinstance(response.content, str) else str(response.content)
-            try:
-                answer = json.loads(text)
-                verdict, reason = answer["verdict"], answer["reason"]
-            except (json.JSONDecodeError, KeyError, TypeError):
-                verdict, reason = "NO", f"unreadable validator answer {text.strip()[:200]!r}"
+            base = str(getattr(getattr(model, "client", None), "base_url", ""))
+            api = validator_api(base, getattr(model, "model_id", ""), getattr(model, "validator_api_type", "auto"))
+            check = _decider_verdict if api == "decisions" else _chat_verdict
+            verdict, reason = check(model, image, task)
             update(span, metadata={"accepted": verdict == "YES"}, output=payload(reason))
             score(span, "image_validator_accepted", verdict == "YES")
         log.info("validator %s for %r, %s: %s", verdict, task, path, short(reason, 500))

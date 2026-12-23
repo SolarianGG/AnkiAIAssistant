@@ -4,6 +4,10 @@ from anki.collection import Collection
 from anki_ai_assistant.anki_api.service import AnkiService
 
 
+def pytest_addoption(parser):
+    parser.addoption("--live-media", action="store_true", help="Run media tests against external services")
+
+
 @pytest.fixture
 def col(tmp_path):
     collection = Collection(str(tmp_path / "test.anki2"))

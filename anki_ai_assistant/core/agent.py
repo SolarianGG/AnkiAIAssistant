@@ -1,6 +1,7 @@
 import importlib.resources
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ from smolagents import LogLevel, Tool, ToolCallingAgent
 from smolagents.utils import AgentGenerationError, AgentToolCallError, AgentToolExecutionError
 
 from .history import NativeToolHistory
+from .logs import log
 from .checks import WRITE_RISKS, check_answer_has_text, check_changes_made
 from .config import current_profile, profile_label
 from .models import build_model
@@ -47,15 +49,29 @@ class AssistantAgent(NativeToolHistory, ToolCallingAgent):
     the error stays next to the call in the history.
 
     Also counts the write tools that succeeded in the current request, for check_changes_made,
-    and stops the request when the model repeats one failing call MAX_SAME_FAILED_CALLS times."""
+    and stops repeated execution errors or invalid arguments for the same tool."""
 
     request_writes = 0
 
     def run(self, *args, **kwargs):
         self.request_writes = 0
         self._failed_calls: dict[str, int] = {}
+        self._invalid_calls: dict[str, int] = {}
+        self._validation_lock = threading.Lock()
         self._same_results: dict[str, int] = {}
         return super().run(*args, **kwargs)
+
+    def process_tool_calls(self, chat_message, memory_step):
+        # Normalize before smolagents emits the call so the UI, history and repeat checks
+        # all see the arguments that actually ran.
+        for call in chat_message.tool_calls or []:
+            function = call.function
+            tool = self.tools.get(function.name)
+            if (getattr(tool, "risk", None) == "read" and tool.inputs == {}
+                    and isinstance(function.arguments, dict) and function.arguments):
+                log.info("Ignoring unexpected argument names for %s: %r", function.name, list(function.arguments))
+                function.arguments = {}
+        yield from super().process_tool_calls(chat_message, memory_step)
 
     @staticmethod
     def _call_key(tool_name: str, arguments: Any) -> str:
@@ -95,12 +111,20 @@ class AssistantAgent(NativeToolHistory, ToolCallingAgent):
                 raise
             tool = self.tools.get(tool_name) or self.managed_agents.get(tool_name)
             hint = f" {describe_inputs(tool)}" if tool is not None else ""
-            return self._failed(tool_name, arguments,
-                                f"{TOOL_ERROR_PREFIX}the call was not run: {e}.{hint} Fix the call before trying again.")
+            with self._validation_lock:
+                count = self._invalid_calls.get(tool_name, 0) + 1
+                self._invalid_calls[tool_name] = count
+            if count >= MAX_SAME_FAILED_CALLS:
+                raise RepeatedCallError(
+                    f"The model supplied invalid arguments for {tool_name} {count} times and was stopped. "
+                    f"Last error: {e}.{hint}", self.logger) from e
+            return f"{TOOL_ERROR_PREFIX}the call was not run: {e}.{hint} Fix the call before trying again."
         except AgentToolExecutionError as e:
             if tool_name == "final_answer":
                 raise
             return self._failed(tool_name, arguments, f"{TOOL_ERROR_PREFIX}{e}")
+        with self._validation_lock:
+            self._invalid_calls.pop(tool_name, None)
         if getattr(self.tools.get(tool_name), "risk", "read") in WRITE_RISKS:
             self.request_writes += 1
         if tool_name == "final_answer":

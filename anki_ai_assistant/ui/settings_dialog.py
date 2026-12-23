@@ -8,10 +8,11 @@ import json
 from collections.abc import Callable
 
 from aqt.qt import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
-                    QLabel, QLineEdit, QPushButton, QSpinBox, QTableWidget, QTabWidget,
+                    QLabel, QLineEdit, QPushButton, QScrollArea, QSpinBox, QTableWidget, QTabWidget,
                     QVBoxLayout, QWidget)
 from aqt.utils import showWarning
 
+from ..core.catalog import API_TYPES, catalog, is_openrouter, suggestions
 from ..core.config import ROLES, check_config, duplicate_labels, profile_choices, profile_label, with_profiles
 
 ROLE_TITLES = {
@@ -23,10 +24,13 @@ REASONING_EFFORTS = ["", "none", "low", "medium", "high"]
 
 
 class RoleForm(QGroupBox):
-    def __init__(self, parent: QWidget, role: str, config: dict, is_ollama: Callable[[str], bool]):
+    def __init__(self, parent: QWidget, role: str, config: dict, is_ollama, uses_router):
         super().__init__(ROLE_TITLES[role], parent)
         self.role = role
         self._is_ollama = is_ollama
+        self.uses_router = uses_router
+        self.models = {}
+        self.include_paid = False
         self.config = dict(config)
         form = QFormLayout(self)
 
@@ -35,7 +39,23 @@ class RoleForm(QGroupBox):
         form.addRow("Provider", self.provider)
         self.model = QLineEdit(self)
         self.model.setPlaceholderText("e.g. z-ai/glm-5.3-flash or qwen3.5:9b")
+        if role == "validator":
+            self.model.setToolTip("Use a vision chat model or an OpenRouter Decider model "
+                                  "such as perplexity/pplx-decider-v1.3:free.")
         form.addRow("Model", self.model)
+        self.api = None
+        if role == "validator":
+            self.api = QComboBox(self)
+            for key, title in API_TYPES.items():
+                self.api.addItem(title, key)
+            self.api.setToolTip("Auto uses OpenRouter metadata. Other servers default to Chat Completions.")
+            form.addRow("API type", self.api)
+        self.picker = QComboBox(self)
+        self.picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.picker.setPlaceholderText("Choose a model…")
+        self.picker.activated.connect(self._pick)
+        self.picker_label = QLabel("OpenRouter", self)
+        form.addRow(self.picker_label, self.picker)
 
         self.reasoning = QComboBox(self)
         self.reasoning.setEditable(True)
@@ -60,7 +80,29 @@ class RoleForm(QGroupBox):
         self.extra_body = QLineEdit(self)
         self.extra_body.setPlaceholderText('optional JSON, e.g. {"provider": {"order": ["fireworks"]}}')
         form.addRow("Extra request fields", self.extra_body)
+        if self.api is not None:
+            self.api.currentIndexChanged.connect(self.update_suggestions)
         self.load(config)
+
+    def _pick(self, index):
+        if index >= 0:
+            self.model.setText(self.picker.itemData(index))
+            self.picker.setCurrentIndex(-1)
+
+    def update_suggestions(self):
+        visible = self.uses_router(self.provider.currentText())
+        self.picker.setVisible(visible)
+        self.picker_label.setVisible(visible)
+        mode = self.api.currentData() if self.api is not None else "auto"
+        self.reasoning.setEnabled(mode != "decisions")
+        self.picker.clear()
+        if visible:
+            for mid, label in suggestions(self.models, self.role, mode, self.include_paid):
+                self.picker.addItem(label, mid)
+            count = self.picker.count()
+            self.picker.setPlaceholderText(f"Choose a model ({count})…" if count else "No suggestions")
+            self.picker.setEnabled(bool(count))
+            self.picker.setCurrentIndex(-1)
 
     def load(self, config: dict) -> None:
         """Show this role config."""
@@ -70,6 +112,8 @@ class RoleForm(QGroupBox):
             self.provider.addItem(provider)
         self.provider.setCurrentText(provider)
         self.model.setText(config.get("model", ""))
+        if self.api is not None:
+            self.api.setCurrentIndex(max(0, self.api.findData(config.get("api_type", "auto"))))
         self.reasoning.setCurrentText(config.get("reasoning_effort", ""))
         if self.max_steps is not None:
             self.max_steps.setValue(int(config.get("max_steps", 20)))
@@ -84,16 +128,19 @@ class RoleForm(QGroupBox):
         visible = self._is_ollama(self.provider.currentText())
         self.context_length_label.setVisible(visible)
         self.context_length.setVisible(visible)
+        self.update_suggestions()
 
     def set_providers(self, names: list[str], renamed: dict[str, str]) -> None:
         current = self.provider.currentText() or self.config.get("provider", "")
         current = renamed.get(current, current)
+        self.provider.blockSignals(True)
         self.provider.clear()
         self.provider.addItems(names)
         if current and current not in names:
             # A provider that was renamed or removed stays visible, and saving reports it
             self.provider.addItem(current)
         self.provider.setCurrentText(current)
+        self.provider.blockSignals(False)
         self.update_context_visibility()  # the provider's API base may have changed
 
     def value(self) -> dict:
@@ -101,6 +148,8 @@ class RoleForm(QGroupBox):
         role = dict(self.config)
         role.update(provider=self.provider.currentText(), model=self.model.text().strip(),
                     reasoning_effort=self.reasoning.currentText().strip())
+        if self.api is not None:
+            role["api_type"] = self.api.currentData()
         if self.max_steps is not None:
             role["max_steps"] = self.max_steps.value()
         if self.context_length.value():
@@ -158,14 +207,35 @@ class SettingsDialog(QDialog):
         models_tab = QWidget(self)
         models_layout = QVBoxLayout(models_tab)
         models_layout.addWidget(self._profile_box(models_tab))
-        self.roles = {role: RoleForm(models_tab, role, self.config["roles"].get(role, {}), self._is_ollama_provider)
+        self.catalog_loaded = False
+        self.closed_dialog = False
+        self.finished.connect(self._closed)
+        row = QHBoxLayout()
+        self.price_filter = QComboBox(models_tab)
+        self.price_filter.addItems(["Free only", "Free + low cost"])
+        self.price_filter.setToolTip("Base prices in USD per million input / output tokens. "
+                                     "Low cost means up to $0.50 in and $2 out. Actual rates may vary.")
+        self.price_filter.currentIndexChanged.connect(self._filter_models)
+        self.catalog_status = QLabel("OpenRouter", models_tab)
+        self.refresh = QPushButton("Refresh models", models_tab)
+        self.refresh.clicked.connect(lambda: self._load_models(True))
+        row.addWidget(self.price_filter)
+        row.addWidget(self.catalog_status, 1)
+        row.addWidget(self.refresh)
+        models_layout.addLayout(row)
+        self.roles = {role: RoleForm(models_tab, role, self.config["roles"].get(role, {}),
+                                     self._is_ollama_provider, self._uses_router)
                       for role in ROLES}
         for form in self.roles.values():
             models_layout.addWidget(form)
         for signal in (self.profile_name.textChanged, self.roles["manager"].model.textChanged,
                        self.roles["manager"].provider.currentTextChanged):
             signal.connect(self._update_profile_label)
-        tabs.addTab(models_tab, "Models")
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(models_tab)
+        tabs.addTab(scroll, "Models")
+        self.resize(780, 700)
 
         # General
         general_tab = QWidget(self)
@@ -207,7 +277,7 @@ class SettingsDialog(QDialog):
             "process environment settings. Saved keys are stored in the add-on config.", langfuse_tab, wordWrap=True))
         tabs.addTab(langfuse_tab, "Langfuse")
 
-        tabs.currentChanged.connect(lambda _index: self._refresh_providers())
+        tabs.currentChanged.connect(self._tab_changed)
         self._refresh_providers()
 
         layout.addWidget(QLabel("Changes apply in the next dialog of the chat.", self))
@@ -216,6 +286,46 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self._on_save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _closed(self):
+        self.closed_dialog = True
+
+    def _uses_router(self, provider):
+        return any(name == provider and is_openrouter(base) for name, base, _ in self._provider_rows())
+
+    def _tab_changed(self, index):
+        self._refresh_providers()
+        if index == 1 and not self.catalog_loaded and any(is_openrouter(b) for _, b, _ in self._provider_rows()):
+            self._load_models(False)
+
+    def _load_models(self, refresh):
+        from aqt import mw
+        if self.refresh.isEnabled():
+            self.refresh.setEnabled(False)
+            self.catalog_status.setText("Loading OpenRouter models…")
+            mw.taskman.run_in_background(lambda: catalog(refresh), self._models_loaded)
+
+    def _models_loaded(self, future):
+        if self.closed_dialog:
+            return
+        self.refresh.setEnabled(True)
+        try:
+            models, stale = future.result()
+        except Exception as exc:
+            self.catalog_status.setText("Catalog unavailable. Enter a model ID.")
+            self.catalog_status.setToolTip(str(exc))
+            return
+        self.catalog_loaded = True
+        self.catalog_status.setText(("Offline · cached prices" if stale else "OpenRouter") + " · $/1M in / out")
+        self.catalog_status.setToolTip(self.price_filter.toolTip())
+        for form in self.roles.values():
+            form.models = models
+        self._filter_models()
+
+    def _filter_models(self):
+        for form in self.roles.values():
+            form.include_paid = self.price_filter.currentIndex() == 1
+            form.update_suggestions()
 
     # Profiles: saved sets of the three roles' models, to switch between them in the chat
 
@@ -364,6 +474,7 @@ class SettingsDialog(QDialog):
         renamed = self._renamed_providers()
         for form in self.roles.values():
             form.set_providers(names, renamed)
+        self._update_profile_label()
 
     def collect(self) -> dict:
         """The edited config; raises ValueError with a message for the user."""
