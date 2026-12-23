@@ -115,7 +115,13 @@ class AddNotesTool(AnkiWriteTool):
 
         def prepare(col: Collection):
             # The deck must exist: creating it here turned a misspelt name into a new deck
-            deck_id = find_deck(col, deck)["id"]
+            target = find_deck(col, deck)
+            deck_id = target["id"]
+            selected = self.service.selected_deck_ids()
+            if selected and deck_id not in selected:
+                raise AnkiToolError("Use only decks selected for this message. Check their ids with list_decks.")
+            if target["dyn"]:
+                raise AnkiToolError("Cannot add notes to a filtered deck. Ask the user to choose a regular deck.")
             model = find_note_type(col, note_type or "Basic")
             check_field_names(model, {name for note in notes for name in note})
             _check_media(col, [value for note in notes for value in note.values()])
@@ -142,6 +148,9 @@ class AddNotesTool(AnkiWriteTool):
         added = []
         if ready:
             def add(col: Collection) -> None:
+                current = col.decks.get(deck_id, default=False)
+                if not current or current["dyn"]:
+                    raise AnkiToolError("The destination deck is no longer available.")
                 for index, note in ready:
                     try:
                         col.add_note(note, deck_id)

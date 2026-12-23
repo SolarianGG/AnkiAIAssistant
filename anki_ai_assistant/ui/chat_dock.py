@@ -6,12 +6,13 @@ from typing import Any
 
 from aqt import dialogs, gui_hooks
 from aqt.main import AnkiQt
-from aqt.qt import (QComboBox, QDesktopServices, QDockWidget, QHBoxLayout, QKeySequence, QLabel, QPlainTextEdit,
+from aqt.qt import (QComboBox, QDesktopServices, QDockWidget, QHBoxLayout, QKeySequence, QLabel,
                     QPushButton, QShortcut, QSizePolicy, QTextBrowser, QToolButton, QUrl, QVBoxLayout, QWidget,
                     Qt)
 
 from ..core.config import load_config, profile_choices, profile_label, with_profile
-from ..core.context import NotesContext, task_with_context
+from ..core.context import DeckRef, DeckSelection, NotesContext, task_with_context
+from .deck_picker import ChatInput, DeckButton, DeckPicker
 from ..core.transcript import BROWSE_LINK, STEP_LINK, Transcript
 
 ADDON_DIR = Path(__file__).resolve().parent.parent
@@ -42,6 +43,8 @@ class ChatDock(QDockWidget):
         self.log_path = None
         self.transcript = Transcript()
         self.context: NotesContext | None = None
+        self.decks = DeckSelection()
+        self._submitted_deck_ids = frozenset()
         self.setObjectName("AIAssistantDock")
         self.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
 
@@ -79,8 +82,26 @@ class ChatDock(QDockWidget):
         context_row.addWidget(self.context_clear)
         layout.addLayout(context_row)
 
-        self.input = QPlainTextEdit(body)
-        self.input.setPlaceholderText("Ask the assistant… (Ctrl+Enter to send)")
+        deck_row = QHBoxLayout()
+        self.deck_button = DeckButton(body)
+        self.deck_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.deck_button.clicked.connect(self._pick_deck)
+        deck_row.addWidget(self.deck_button, stretch=1)
+        self.pin = QToolButton(body)
+        self.pin.setCheckable(True)
+        self.pin.setText("Pin")
+        self.pin.clicked.connect(self._toggle_pin)
+        deck_row.addWidget(self.pin)
+        self.clear_deck = QToolButton(body)
+        self.clear_deck.setText("✕")
+        self.clear_deck.clicked.connect(self._clear_deck)
+        deck_row.addWidget(self.clear_deck)
+        layout.addLayout(deck_row)
+        self._show_deck()
+
+        self.input = ChatInput(body)
+        self.input.pick_deck.connect(self._pick_deck)
+        self.input.setPlaceholderText("Ask the assistant… (@ deck, Ctrl+Enter to send)")
         self.input.setMaximumHeight(100)
         layout.addWidget(self.input)
         send_shortcut = QShortcut(QKeySequence("Ctrl+Return"), self.input)
@@ -104,7 +125,7 @@ class ChatDock(QDockWidget):
 
         mw.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self)
         self.hide()
-        gui_hooks.profile_will_close.append(self.stop)
+        gui_hooks.profile_will_close.append(self._close_profile)
         self.set_context(None)
         self._fill_model_picker()
         self._set_busy(False)
@@ -112,9 +133,67 @@ class ChatDock(QDockWidget):
 
     # Actions
 
+    def _close_profile(self):
+        self.stop()
+        self.decks = DeckSelection()
+        self._show_deck()
+
+    def _pick_deck(self):
+        if self.mw.col is None:
+            return
+        decks = [DeckRef(d.id, d.name) for d in self.mw.col.decks.all_names_and_ids()]
+        picker = DeckPicker(self.input, decks, self.decks.active)
+        if picker.exec():
+            if picker.choice:
+                self.decks.once = () if picker.choice == self.decks.pinned else picker.choice
+                self._show_deck()
+            else:
+                self._clear_deck()
+        picker.deleteLater()
+        self.input.setFocus()
+
+    def _toggle_pin(self, checked: bool):
+        decks = self.decks.active
+        self.decks = DeckSelection(pinned=decks) if checked else DeckSelection(once=decks)
+        self._show_deck()
+
+    def _clear_deck(self):
+        if self.decks.once:
+            self.decks.once = ()
+        else:
+            self.decks.pinned = ()
+        self._show_deck()
+
+    def _show_deck(self):
+        decks = self.decks.active
+        pinned = not self.decks.once and bool(decks)
+        self.pin.setVisible(bool(decks))
+        self.clear_deck.setVisible(bool(decks))
+        self.pin.setChecked(pinned)
+        self.pin.setText("Pinned" if pinned else "Pin")
+        self.pin.setToolTip("Use for this message only" if pinned else "Keep this selection for the dialog")
+        label = decks[0].name if decks else "Choose decks"
+        if len(decks) > 1:
+            label += f"  +{len(decks) - 1}"
+        self.deck_button.show_name(label)
+        hint = "\n".join(d.name for d in decks) or "Choose decks for the next message"
+        restore = ", ".join(d.name for d in self.decks.pinned) if self.decks.once else ""
+        if restore:
+            hint += f"\nAfter sending, return to {restore}"
+        self.deck_button.setToolTip(hint)
+        self.clear_deck.setToolTip(f"Return to {restore}" if restore else "Clear selection")
+
     def send(self) -> None:
         task = self.input.toPlainText().strip()
         if not task or self._busy():
+            return
+        if self.mw.col is None:
+            self._add_error("Open a collection before sending a message.")
+            return
+        try:
+            decks = self.decks.resolve(self.mw.col)
+        except ValueError as error:
+            self._add_error(str(error))
             return
         try:
             runner = self._get_runner()
@@ -123,12 +202,21 @@ class ChatDock(QDockWidget):
             return
         self.input.clear()
         context = self.context
-        self.transcript.add_message("user", task, context.label if context else "")
+        self._submitted_deck_ids = frozenset(d.id for d in decks)
+        labels = [d.name for d in decks]
+        if context:
+            labels.append(context.label)
+        self.transcript.add_message("user", task, " · ".join(labels))
+        if self.decks.once:
+            self.decks.once = ()
+        else:
+            self.decks.pinned = decks
+        self._show_deck()
         # The context is for this request; the ids stay in the dialog's history for the next ones
         self.set_context(None)
         self._render(to_bottom=True)
         self._set_busy(True)
-        runner.submit(task_with_context(task, context), telemetry_settings=self._config().get("langfuse"))
+        runner.submit(task_with_context(task, context, decks), telemetry_settings=self._config().get("langfuse"))
 
     def stop(self) -> None:
         if self._busy():
@@ -140,6 +228,8 @@ class ChatDock(QDockWidget):
             if self.runner.busy:
                 return
             self.runner.new_dialog()
+        self.decks = DeckSelection()
+        self._show_deck()
         self.transcript.clear()
         self._render()
         self.status.setText("")
@@ -242,6 +332,7 @@ class ChatDock(QDockWidget):
         mw = self.mw
         return AnkiService(
             lambda: mw.col,
+            selected_deck_ids=lambda: self._submitted_deck_ids,
             run_on_main=mw.taskman.run_on_main,
             # What CollectionOp does after an operation: refresh the undo menu, the browser and the main screen
             on_changes=lambda changes: on_op_finished(mw, changes, None),

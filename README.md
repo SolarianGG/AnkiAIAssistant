@@ -103,6 +103,15 @@ Example requests:
       `TAVILY_API_KEY` in the environment. Saved changes take effect in a new chat dialog.
 4. Open the chat with **Tools > AI Assistant**.
 
+In the chat, click **@ Choose decks** or type `@` at the start of a word. Search by any part of
+the full deck path. Click rows or use ↑/↓ and **Shift+Enter** to toggle decks across searches.
+Click **Apply** to keep the checked decks in selection order. Esc cancels. Enter picks the
+highlighted deck alone unless you toggled a row, in which case it applies the checked set.
+**Pin** keeps the entire selection until you clear it or start a new dialog. Changing the selection
+overrides the pin for one message. Pin the new selection to replace the previous one.
+You can attach selected notes and decks together. For example, ask to compare two decks or
+add words to the second deck. The selection restricts `add_notes` destinations, not every search or edit.
+
 Each word gets up to two image searches within 60 seconds of its first search per user request.
 If either limit is reached, the assistant skips the picture and continues with the other fields and words.
 When OpenSERP is unavailable, both page and image searches bypass it for five minutes.

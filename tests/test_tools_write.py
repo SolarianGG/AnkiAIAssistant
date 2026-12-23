@@ -28,6 +28,27 @@ def test_all_write_tools_are_valid_smolagents_tools(service, tmp_path):
         assert get_tool_json_schema(tool)["function"]["name"] == tool.name
 
 
+def test_chat_deck_restricts_add_notes(col, service, german):
+    from anki_ai_assistant.anki_api.tools_base import AnkiToolError
+    from anki_ai_assistant.core.context import DeckRef, DeckSelection
+
+    did = col.decks.id_for_name("German::Nouns")
+    other = col.decks.id_for_name("Default")
+    selection = DeckSelection(once=(DeckRef(other, "Default"), DeckRef(did, "Former name")))
+    assert [d.name for d in selection.resolve(col)] == ["Default", "German::Nouns"]
+    service.selected_deck_ids = lambda: frozenset((other, did))
+    tool = AddNotesTool(service)
+    notes = [{"Front": "der Adler", "Back": "eagle"}]
+    with pytest.raises(AnkiToolError, match="selected"):
+        tool.forward("German", notes)
+    assert not col.find_notes("Adler")
+    assert call(tool, deck="German::Nouns", notes=notes)["added"]
+    assert call(tool, deck="Default", notes=[{"Front": "other"}])["added"]
+    col.decks.remove([did])
+    with pytest.raises(ValueError, match="no longer exists"):
+        selection.resolve(col)
+
+
 def test_create_deck(service, col):
     assert call(CreateDeckTool(service), name="German::Verbs")["created"] is True
     assert col.decks.id_for_name("German") is not None

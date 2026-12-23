@@ -34,12 +34,14 @@ class AnkiService:
     Without it destructive actions are declined."""
 
     def __init__(self, get_col: Callable[[], Collection | None], *,
+                 selected_deck_ids: Callable[[], frozenset[int]] = frozenset,
                  run_on_main: Callable[[Callable[[], None]], None] | None = None,
                  on_changes: Callable[[OpChanges], None] | None = None,
                  backup: Callable[[Collection], None] | None = None,
                  confirm: Callable[[ChangePlan], Decision] | None = None,
                  timeout: float = 120.0):
         self._get_col = get_col
+        self.selected_deck_ids = selected_deck_ids
         self._run_on_main = run_on_main
         self._on_changes = on_changes
         self._backup = backup
